@@ -79,7 +79,7 @@ class PortableTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.write_executable(root / "gputaskman.exe", 0xAA64)
-            for dll in ("NVML.dll", "atiadlxx.dll", "amd_smi.dll"):
+            for dll in ("NVML.dll", "atiadlxx.dll", "amd_smi.dll", "ControlLib.dll"):
                 (root / dll).write_bytes(b"driver")
                 with self.assertRaisesRegex(ValueError, "must not be distributed"):
                     create_archive(root, root / "output", "0.1.0", "arm64")

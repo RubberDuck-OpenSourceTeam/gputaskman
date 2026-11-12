@@ -67,7 +67,7 @@ This display-only choice applies to all GPUs and resets to full when the app res
 
 | Layer | Source | Works for |
 |---|---|---|
-| **Device** telemetry | NVML, AMD ADL, optional AMD SMI, Intel WDDM activity on Windows; amdgpu or Intel (i915) sysfs on Linux | availability varies by GPU and driver |
+| **Device** telemetry | NVML, AMD ADL, optional AMD SMI, Intel IGCL and WDDM activity on Windows; amdgpu or Intel (i915) sysfs on Linux | availability varies by GPU and driver |
 | **Per-process** VRAM, spill to RAM, per-engine load | Windows WDDM counters (dxgkrnl); DRM fdinfo for amdgpu or Intel (i915) on Linux | workloads visible to WDDM or DRM |
 | **Which runtime** (CUDA, HIP, Vulkan, D3D12, ggml, ONNX, PyTorch...) | DLLs mapped in the process | everything |
 | **Which model file** | memory-mapped files + command line | llama.cpp, stable-diffusion.cpp, LM Studio, Ollama |
@@ -437,7 +437,9 @@ class GpuTaskManager(App):
 
     def render_dashboard(self) -> None:
         amd = bool(self.snapshots[0].adapter and self.snapshots[0].adapter.vendor_id == 0x1002)
-        clock_label = "SM/GFX clock" if len(self.snapshots) > 1 else "GFX clock" if amd else "SM clock"
+        intel = bool(self.snapshots[0].adapter and self.snapshots[0].adapter.vendor_id == 0x8086)
+        clock_label = ("GPU clock" if len(self.snapshots) > 1 else
+                       "GFX clock" if amd else "GT clock" if intel else "SM clock")
         memory_label = "GPU memory" if any(s.windows_integrated for s in self.snapshots) else "VRAM"
         labels = (clock_label, memory_label)
         if getattr(self, "_chart_labels", None) != labels:
@@ -449,7 +451,7 @@ class GpuTaskManager(App):
                  memory_label if self.CHARTS[index] == "VRAM" else self.CHARTS[index], index)
                 for index in self.available_charts)])
             selector.value = selected
-        self._amd_chart_labels = amd
+        self._clock_kind = "GFX" if amd else "GT" if intel else "SM"
         devices = []
         for index, snap in enumerate(self.snapshots):
             if len(self.snapshots) > 1:
@@ -575,6 +577,11 @@ class GpuTaskManager(App):
             legend.append("\n     " + memory_note(s), style="grey62")
         if nv and nv.util_gpu_source:
             legend.append("\n     GPU load: " + nv.util_gpu_source + " (process counters combined per engine).", style="grey62")
+        if nv and nv.video_source:
+            legend.append("\n     Video load: " + nv.video_source + " (process counters combined per engine).", style="grey62")
+        if nv and nv.source == "Intel IGCL":
+            legend.append("\n     Intel IGCL: GT clock and GPU temperature; GPU-chip power is an energy-counter average.",
+                          style="grey62")
         if s.counter_status:
             legend.append("\n     " + s.counter_status, style="grey62")
         if s.process_status:
@@ -589,13 +596,13 @@ class GpuTaskManager(App):
             tx = nv.pcie_tx_kbs / 1024 if nv.pcie_tx_kbs is not None else None
             pstate = f"P{nv.pstate}" if nv.pstate is not None else "P N/A"
             is_amd = nv.source.startswith("AMD ")
-            is_intel = nv.source == "Intel sysfs"
+            is_intel = nv.source in ("Intel sysfs", "Intel IGCL")
             m = Text()
-            label = "AMD gfx" if is_amd else ("Intel GT" if is_intel else "GPU")
+            label = "AMD gfx" if is_amd else ("Intel GT" if nv.source == "Intel sysfs" else "GPU")
             m.append(f"{label} {format_metric(nv.util_gpu, unit='%')}", style=f"bold {self.CHART_COLORS['GPU']}")
             m.append(f"  Mem activity {format_metric(nv.util_mem, unit='%')}", style=self.CHART_COLORS["Mem activity"])
             m.append(f"  PCIe↓{format_metric(rx, '.0f'):>5} ↑{format_metric(tx, '.0f'):>4} MB/s")
-            if nv.enc or nv.dec:
+            if nv.enc is not None or nv.dec is not None:
                 m.append(f"  enc {format_metric(nv.enc, unit='%')} dec {format_metric(nv.dec, unit='%')}")
             if nv.video is not None:
                 m.append(f"  video {format_metric(nv.video, unit='%')}")
@@ -653,7 +660,8 @@ class GpuTaskManager(App):
             for index, snap in enumerate(self.snapshots):
                 self.snap = snap
                 self._use_history(index)
-                self._amd_chart_labels = bool(snap.adapter and snap.adapter.vendor_id == 0x1002)
+                vendor = snap.adapter.vendor_id if snap.adapter else 0
+                self._clock_kind = "GFX" if vendor == 0x1002 else "GT" if vendor == 0x8086 else "SM"
                 grid, note = self._chart_content()
                 charts.extend([Text(f"GPU {index}", style="bold"), grid])
                 notes.append(f"GPU {index}: {note}")
@@ -661,7 +669,8 @@ class GpuTaskManager(App):
             self.query_one("#chart-note", Static).update("\n".join(notes))
             self.snap = self.snapshots[0]
             self._use_history(0)
-            self._amd_chart_labels = bool(self.snap.adapter and self.snap.adapter.vendor_id == 0x1002)
+            vendor = self.snap.adapter.vendor_id if self.snap.adapter else 0
+            self._clock_kind = "GFX" if vendor == 0x1002 else "GT" if vendor == 0x8086 else "SM"
             return
         if self.snap is not None:
             grid, note = self._chart_content()
@@ -684,8 +693,8 @@ class GpuTaskManager(App):
             name = self.CHARTS[index]
             if name == "VRAM" and self.snap.windows_integrated:
                 name = "GPU mem"
-            if getattr(self, "_amd_chart_labels", False) and name == "SM clock":
-                name = "GFX clock"
+            if name == "SM clock":
+                name = f"{getattr(self, '_clock_kind', 'SM')} clock"
             cell = Text(f"{name:<12} ", style=style)
             cell.append(f"{format_metric(current, '.0f', unit):>8} ", style="bold")
             cell.append(spark(values, max(1, cell_width - 22), scale))
@@ -697,7 +706,7 @@ class GpuTaskManager(App):
         note = (
             "Recent samples · blank = no reading" if self.snap.backend == "metal" else
             f"Recent samples · blank = no reading · power 0–{power_scale:.0f} W · "
-            f"{'GFX' if getattr(self, '_amd_chart_labels', False) else 'SM'} clock 0–{clock_scale:.0f} MHz"
+            f"{getattr(self, '_clock_kind', 'SM')} clock 0–{clock_scale:.0f} MHz"
         )
         return grid, note
 

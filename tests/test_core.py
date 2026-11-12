@@ -30,6 +30,7 @@ from gputaskman.dxgi import Adapter
 from gputaskman.gguf import GgufInfo, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
+from gputaskman import igcl
 from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, is_gpu_device,
                             llama_server_models, lmstudio_models, parse_flags, parse_load_log, probe_server,
                             redact_cmdline)
@@ -469,6 +470,61 @@ class MemoryTests(unittest.TestCase):
             data["engine"] = []
             self.assertNotIn(1, counters.sample()[1])
 
+    def test_video_engines_are_grouped_by_luid_physical_engine_and_kind(self):
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        data = {"engine": [
+            ("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_VideoEncode", 40),
+            ("pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_VideoEncode", 70),
+            ("pid_3_luid_0x0_0x1_phys_1_eng_0_engtype_VideoEncode", 20),
+            ("pid_1_luid_0x0_0x1_phys_0_eng_1_engtype_VideoDecode", 0),
+            ("pid_1_luid_0x0_0x2_phys_0_eng_1_engtype_VideoDecode", 35),
+        ]}
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+            _, adapters = counters.sample()
+        self.assertEqual((adapters[1].util_enc, adapters[1].util_dec), (100, 0))
+        self.assertEqual((adapters[2].util_enc, adapters[2].util_dec), (None, 35))
+
+    def test_intel_video_fallback_keeps_missing_separate_from_zero(self):
+        c = Collector.__new__(Collector)
+        c.adapter = Adapter(1, "Arc", 0x8086, GiB, 0, False, integrated=False)
+        c.adapters = [c.adapter]
+        c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+        c.nvml = Mock(ok=False)
+        c.igcl = None
+        c.counters = Mock(outside={})
+        c.counters.sample.return_value = ({1: {}}, {1: AdapterGpu(dedicated=0, shared=0, util_enc=0)})
+        c.inspector, c.prober = Mock(), Mock()
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            s = c.sample()
+        self.assertEqual((s.nv.enc, s.nv.dec), (0, None))
+        self.assertIn("Video encode 0%  decode N/A", to_text(s))
+        self.assertIn("Windows WDDM", to_dict(s)["device"]["video_source"])
+
+    def test_intel_igcl_and_wddm_sources_remain_distinct(self):
+        c = Collector.__new__(Collector)
+        c.adapter = Adapter(1, "Arc", 0x8086, GiB, 0, False, integrated=False)
+        c.adapters = [c.adapter]
+        c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+        c.nvml = Mock(ok=False)
+        c.igcl = Mock(status="")
+        c.igcl.sample.return_value = NvDevice(index=0, source="Intel IGCL", sm_clock=1700, temp=60, power_w=40)
+        c.counters = Mock(outside={})
+        c.counters.sample.return_value = (
+            {1: {}}, {1: AdapterGpu(dedicated=0, shared=0, util_gpu=15, util_enc=0, util_dec=24)})
+        c.inspector, c.prober = Mock(), Mock()
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            s = c.sample()
+        self.assertEqual((s.nv.util_gpu, s.nv.enc, s.nv.dec, s.nv.sm_clock, s.nv.power_w),
+                         (15, 0, 24, 1700, 40))
+        self.assertIsNone(s.nv.util_mem)
+        text = to_text(s)
+        self.assertIn("GPU 15%", text)
+        self.assertIn("GT 1700 MHz", text)
+        self.assertIn("encode 0%  decode 24%", text)
+        self.assertIn("Intel IGCL: GT clock", text)
+
     def test_missing_process_counters_are_not_reported_as_zero(self):
         s = snapshot()
         s.procs[0].gpu.available = {"dedicated"}
@@ -604,6 +660,110 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(public.procs[0].llm.models[0].path, "model.gguf")
         self.assertIn("private-test-value", original.procs[0].detail.cmdline)
         self.assertIn("Users", original.procs[0].llm.models[0].path)
+
+
+class IgclTests(unittest.TestCase):
+    def fake_driver(self, devices, samples):
+        dll = Mock()
+        def init(args, context):
+            self.assertEqual((args._obj.app_version, args._obj.flags), (1 << 16, 1))
+            context._obj.value = 123
+            return 0
+        def enumerate_devices(context, count, handles):
+            count._obj.value = len(devices)
+            if handles is not None:
+                for i, handle in enumerate(devices):
+                    handles[i] = handle
+            return 0
+        def properties(handle, props):
+            luid, vendor = devices[handle]
+            value = ctypes.cast(props._obj.device_id, ctypes.POINTER(igcl._Luid)).contents
+            value.low, value.high = luid & 0xffffffff, ctypes.c_int32(luid >> 32).value
+            props._obj.vendor = vendor
+            props._obj.device_type = 1
+            return 0
+        def telemetry(handle, output):
+            sample = samples.pop(0)
+            if isinstance(sample, int):
+                return sample
+            for name, (value, units) in sample.items():
+                item = getattr(output._obj, name)
+                item.supported, item.units, item.type = True, units, 9
+                item.value.f64 = value
+            return 0
+        dll.ctlInit.side_effect = init
+        dll.ctlEnumerateDevices.side_effect = enumerate_devices
+        dll.ctlGetDeviceProperties.side_effect = properties
+        dll.ctlPowerTelemetryGet.side_effect = telemetry
+        return dll
+
+    def test_exact_luid_and_counter_rates(self):
+        sample = lambda t, e: {"timestamp": (t, 7), "gpu_energy": (e, 6),
+                               "gpu_clock": (1800, 0), "gpu_temperature": (55, 5)}
+        samples = [sample(100, 1000), sample(102, 1100), sample(102, 1100),
+                   sample(101, 1050), sample(103, 1050), 42, sample(104, 1200)]
+        dll = self.fake_driver({10: (2, 0x8086), 20: (1, 0x8086)}, samples)
+        with patch.object(igcl.ctypes, "CDLL", return_value=dll) as load:
+            provider = igcl.Igcl(Adapter(1, "Arc", 0x8086, 0, 0, False), 3)
+            result = provider.sample()
+            self.assertEqual((result.sm_clock, result.temp, result.power_w), (1800, 55, 50))
+            self.assertEqual((result.source, result.power_kind), ("Intel IGCL", "GPU chip"))
+            self.assertEqual(dll.ctlPowerTelemetryGet.call_args.args[0], 20)
+            self.assertIsNone(provider.sample().power_w)
+            self.assertIsNone(provider.sample().power_w)  # timestamp went backwards
+            self.assertEqual(provider.sample().power_w, 0)
+            self.assertIsNone(provider.sample())
+            self.assertIn("0x0000002A", provider.status)
+            self.assertIsNone(provider.sample().power_w)  # failed query discarded the baseline
+            provider.close()
+            dll.ctlClose.assert_called_once()
+            self.assertTrue(str(load.call_args.args[0]).endswith("ControlLib.dll"))
+
+    def test_unavailable_values_and_invalid_units_are_not_zero(self):
+        sample = {"timestamp": (0, 7), "gpu_energy": (0, 6),
+                  "gpu_clock": (0, 0), "gpu_temperature": (0, 5)}
+        wrong = {"timestamp": (1, 7), "gpu_energy": (0, 6),
+                 "gpu_clock": (99, 5), "gpu_temperature": (float("nan"), 5)}
+        dll = self.fake_driver({10: (1, 0x8086)}, [sample, wrong, {}])
+        with patch.object(igcl.ctypes, "CDLL", return_value=dll):
+            provider = igcl.Igcl(Adapter(1, "Arc", 0x8086, 0, 0, False), 0)
+            result = provider.sample()
+            self.assertIsNone(result.sm_clock)
+            self.assertIsNone(result.temp)
+            self.assertEqual(result.power_w, 0)
+            result = provider.sample()
+            self.assertIsNone(result.power_w)
+            self.assertIn("GT clock unavailable", provider.status)
+            provider.close()
+
+    def test_unmatched_and_duplicate_luids_never_sample(self):
+        for devices in ({10: (2, 0x8086)}, {10: (1, 0x8086), 20: (1, 0x8086)},
+                        {10: (1, 0x10de)}):
+            with self.subTest(devices=devices):
+                dll = self.fake_driver(devices, [])
+                with patch.object(igcl.ctypes, "CDLL", return_value=dll):
+                    provider = igcl.Igcl(Adapter(1, "Arc", 0x8086, 0, 0, False), 0)
+                self.assertIsNone(provider.sample())
+                self.assertIn("uniquely match", provider.status)
+                dll.ctlPowerTelemetryGet.assert_not_called()
+                dll.ctlClose.assert_called_once()
+
+    def test_missing_driver_is_explained(self):
+        with patch.object(igcl.ctypes, "CDLL", side_effect=OSError("missing")):
+            provider = igcl.Igcl(Adapter(1, "Arc", 0x8086, 0, 0, False), 0)
+        self.assertIsNone(provider.sample())
+        self.assertIn("missing", provider.status)
+
+    def test_device_failure_discards_energy_baseline(self):
+        sample = {"timestamp": (1, 7), "gpu_energy": (1, 6)}
+        dll = self.fake_driver({10: (1, 0x8086)}, [sample])
+        with patch.object(igcl.ctypes, "CDLL", return_value=dll):
+            provider = igcl.Igcl(Adapter(1, "Arc", 0x8086, 0, 0, False), 0)
+        dll.ctlPowerTelemetryGet.side_effect = OSError("device removed")
+        self.assertIsNone(provider.sample())
+        self.assertIsNone(provider.baseline)
+        self.assertIn("device removed", provider.status)
+        provider.close()
 
 
 class HandyTests(unittest.TestCase):
@@ -1539,6 +1699,24 @@ class LlmWantedTests(unittest.TestCase):
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_intel_clock_and_video_provenance(self):
+        s = snapshot()
+        s.adapter = Adapter(1, "Arc", 0x8086, GiB, 0, False, integrated=False)
+        s.nv = NvDevice(index=0, source="Intel IGCL", sm_clock=1700, util_gpu=15, enc=0, dec=24,
+                        video_source="Windows WDDM busiest encode/decode engine")
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 42)) as pilot:
+                app.apply(s)
+                await pilot.pause()
+                lines = "\n".join(line.plain for line in app.render_device(s).renderables)
+                self.assertIn("GT 1700", lines)
+                self.assertNotIn("SM 1700", lines)
+                self.assertIn("enc 0% dec 24%", lines)
+                self.assertIn("Windows WDDM busiest encode/decode engine", lines)
+                self.assertIn("GT clock", self.chart_text(app))
+                self.assertEqual((app.hist_enc[-1], app.hist_dec[-1]), (0, 24))
+
     async def test_integrated_gpu_labels_and_charts(self):
         s = snapshot()
         s.adapter = Adapter(1, "Integrated", 0x8086, 128 * MiB, 8 * GiB, False, integrated=True)

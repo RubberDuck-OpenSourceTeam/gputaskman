@@ -79,8 +79,14 @@ workloads were not tested on this machine.
 
 Intel Arc on Windows can use WDDM's per-process memory and engine counters. When those counters are
 available, the device GPU activity is the busiest WDDM engine after combining its process counters.
-Intel temperature, power, clocks, and memory activity are not currently available on Windows.
-Arc B580 behavior is covered by mocked counters but has not been validated on Intel hardware.
+For Intel GPUs, encoder and decoder charts use the busiest WDDM engine of the corresponding type;
+missing engine instances remain N/A rather than idle. Intel's driver-supplied IGCL can also report
+GT clock and GPU temperature, and average GPU-chip power from two energy-counter samples. IGCL
+devices are paired by their Windows LUID; missing libraries, permissions, sensors, or matches leave
+the readings unavailable with a reason. The first power sample is N/A until a second reading.
+Memory activity remains N/A: IGCL bandwidth counters and VRAM occupancy are not the same metric
+as NVML's memory-activity percentage. Arc B580 behavior is covered by mocks but has not been validated
+on Intel hardware.
 
 On Windows integrated GPUs, DXCore identifies the adapter by LUID. The GPU memory column is
 `Local Usage` in system RAM, and the header sums the available process counters; it is not a
@@ -115,7 +121,7 @@ uv run --locked gputaskman
 **That's it.** uv obtains the pinned Python version if needed, creates `.venv`, and installs
 the locked dependencies. The first run needs internet access. There is no CUDA Toolkit,
 Visual Studio, administrator session, API key, or model download required to monitor the GPU.
-NVML ships with the NVIDIA driver; AMD ADL is supplied by supported AMD Windows drivers.
+NVML ships with the NVIDIA driver; AMD ADL and Intel IGCL are supplied by their respective Windows drivers.
 
 Already have Python 3.11+ and prefer pip?
 
@@ -942,6 +948,7 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Process list, command line, listening ports | under 1 ms | Once per process / every 5 s |
 | Windows adapter discovery (DXGI + exact-LUID PnP identity + PCI location, no telemetry sample) | ~0.86 ms median, 2.60 ms max in 30 warm reads, 26.1 ms first/cold call (Windows 11 build 28000, RTX Spark N1X, driver 32.0.16.2114); same machine without the PnP probe: ~0.36 ms median | Once at startup; TUI rediscovery every 5 s. PnP uses fixed buffers, one interface lookup per adapter and at most two name-property reads, no path/device enumeration or retries. Synchronous OS calls are not a hard latency bound. Other drivers, virtual displays and multi-GPU laptops unmeasured; provider reconstruction has additional driver-dependent cost |
 | DXCore integrated classification | 0.452 ms median, 0.948 ms max in 100 warm queries on Windows with RTX 4080 SUPER; other adapters unmeasured | One exact-LUID query per adapter on discovery; unknown if unavailable |
+| Intel IGCL telemetry | Not measured: no Intel GPU on the test machine | Intel Windows GPUs only; discovery and one initial sample per collector, then one query per refresh. Driver calls have no hard timeout |
 | Windows NVML handle reacquisition (no telemetry sample) | ~8.7 ms median, 9.3 ms max in 30 reads (Windows 11 build 26340, RTX 4080 SUPER, NVIDIA 630.20) | Every 5 s per active collector; retries initialization after NVML session-loss errors. Other drivers unmeasured |
 | Windows TCC discovery (NVML init, device count, one driver-model read per GPU, shutdown) | First call in 15 fresh processes on the same machine, one WDDM GPU: median 37.6 ms, 27.8-43.8 ms. About 15 ms of that is the first `nvmlInit` (it loads `nvml.dll`), which NVML readings pay anyway; the added cost is one extra init-to-shutdown cycle, median 20.7 ms (13.3-30.3 ms). Later calls are cached (about 3 µs). A TCC GPU adds PCI, name and memory reads, which are unmeasured (no TCC hardware here) | Once per process on Windows, including `--list-gpus`; never repeated while running |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |

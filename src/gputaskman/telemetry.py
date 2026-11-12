@@ -39,3 +39,4 @@ class DeviceTelemetry:
     compute_cap: str = ""
     source: str = "NVML"
     util_gpu_source: str = ""  # when load comes from a different provider than other metrics
+    video_source: str = ""

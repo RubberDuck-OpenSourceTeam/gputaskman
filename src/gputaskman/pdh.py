@@ -114,6 +114,8 @@ class AdapterGpu:
     dedicated: float | None = None
     shared: float | None = None
     util_gpu: float | None = None
+    util_enc: float | None = None
+    util_dec: float | None = None
 
 
 class GpuCounters:
@@ -176,6 +178,7 @@ class GpuCounters:
             return {}, {}
         procs: dict[int, dict[int, ProcGpu]] = defaultdict(dict)
         engine_usage: dict[tuple[int, int, int], float] = defaultdict(float)
+        video_usage: dict[tuple[int, int, int, str], float] = defaultdict(float)
 
         def proc(luid: int, pid: int) -> ProcGpu:
             p = procs[luid].get(pid)
@@ -198,12 +201,20 @@ class GpuCounters:
                 p.engines[_norm_engine(m[6])] += val
                 p.available.add("engine")
                 engine_usage[(luid, int(m[4]), int(m[5]))] += val
+                kind = _norm_engine(m[6])
+                if kind in ("encode", "decode"):
+                    video_usage[(luid, int(m[4]), int(m[5]), kind)] += val
 
         adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
         for (luid, _physical, _engine), usage in engine_usage.items():
             adapter = adapters[luid]
             usage = min(100.0, max(0.0, usage))
             adapter.util_gpu = max(adapter.util_gpu if adapter.util_gpu is not None else 0.0, usage)
+        for (luid, _physical, _engine, kind), usage in video_usage.items():
+            adapter = adapters[luid]
+            attr = "util_enc" if kind == "encode" else "util_dec"
+            previous = getattr(adapter, attr)
+            setattr(adapter, attr, max(previous if previous is not None else 0.0, min(100.0, max(0.0, usage))))
         for attr, key in (("dedicated", "a_dedicated"), ("shared", "a_shared")):
             for name, val in self._read(key):
                 m = _ADAPTER_RE.match(name)

@@ -631,7 +631,7 @@ class CollectorTests(TccTestCase):
 
 
 class CollectorSetupTests(TccTestCase):
-    NAMES = ("GpuCounters", "Nvml", "AmdSmi", "Adl", "ProcInspector", "ServerProber")
+    NAMES = ("GpuCounters", "Nvml", "AmdSmi", "Adl", "Igcl", "ProcInspector", "ServerProber")
 
     def mocks(self, stack):
         mocks = {name: stack.enter_context(patch(f"gputaskman.collector.{name}")) for name in self.NAMES}
@@ -643,6 +643,7 @@ class CollectorSetupTests(TccTestCase):
             mocks = self.mocks(stack)
             c = Collector(0, adapters=[tcc_adapter()], host=False)
         mocks["GpuCounters"].assert_not_called()
+        mocks["Igcl"].assert_not_called()
         mocks["Nvml"].assert_called_once_with()  # one NVML session, shared with the counters
         self.assertIsInstance(c.counters, TccCounters)
         self.assertIs(c.counters.nvml, mocks["Nvml"].return_value)
@@ -653,6 +654,7 @@ class CollectorSetupTests(TccTestCase):
             mocks = self.mocks(stack)
             c = Collector(0, adapters=[listed_adapter(1)], host=False)
         mocks["GpuCounters"].assert_called_once_with()
+        mocks["Igcl"].assert_not_called()
         self.assertIs(c.counters, mocks["GpuCounters"].return_value)
 
     def test_a_failure_while_building_closes_the_nvml_session_it_opened(self):

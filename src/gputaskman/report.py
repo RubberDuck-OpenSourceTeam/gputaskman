@@ -213,8 +213,8 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         rx = nv.pcie_rx_kbs / 1024 if nv.pcie_rx_kbs is not None else None
         tx = nv.pcie_tx_kbs / 1024 if nv.pcie_tx_kbs is not None else None
         pstate = f"P{nv.pstate}" if nv.pstate is not None else "P N/A"
-        is_intel = nv.source == "Intel sysfs"
-        label = "AMD gfx" if nv.source.startswith("AMD ") else ("Intel GT" if is_intel else "GPU")
+        is_intel = nv.source in ("Intel sysfs", "Intel IGCL")
+        label = "AMD gfx" if nv.source.startswith("AMD ") else ("Intel GT" if nv.source == "Intel sysfs" else "GPU")
         clock = (f"gfx {format_metric(nv.gfx_clock)}" if nv.source.startswith("AMD ") else
                  f"GT {format_metric(nv.sm_clock)}" if is_intel else
                  f"SM {format_metric(nv.sm_clock)}")
@@ -229,6 +229,11 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                    f"tx {format_metric(tx, '.0f')} MB/s")
         if nv.util_gpu_source:
             out.append(f"GPU load source: {nv.util_gpu_source} (process counters combined per engine).")
+        if nv.video_source:
+            out.append(f"Video encode {format_metric(nv.enc, unit='%')}  decode {format_metric(nv.dec, unit='%')}"
+                       f"  source: {nv.video_source} (process counters combined per engine).")
+        if nv.source == "Intel IGCL":
+            out.append("Intel IGCL: GT clock and GPU temperature; GPU-chip power is an energy-counter average.")
     out.append("")
     shown = s.procs[:limit]
     w = max([7] + [len(p.pid_label) for p in shown])  # host PIDs like W:120880 are wider

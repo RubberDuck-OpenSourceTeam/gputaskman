@@ -14,6 +14,7 @@ from .amdsmi import AmdSmi, _bdf
 from .adl import Adl
 from .dxgi import VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, Adapter
 from .handy import HandyEvidence, inspect_handy
+from .igcl import Igcl
 from .llm import LlmView, ServerProber, api_key, build_view, gb, ollama_log_path
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
@@ -220,6 +221,7 @@ class Collector:
     drm_card = None  # the selected GPU's AMD or Intel card, when it is one (drm.DrmCard)
     ascend = None  # AscendCounters, when LinuxCounters owns one
     ascend_chip = None  # the selected GPU's Ascend chip, when it is one (ascend.AscendChip)
+    igcl = None
 
     @property
     def backend(self) -> str:
@@ -246,6 +248,10 @@ class Collector:
             resources.callback(self.amdsmi.close)
             self.adl = Adl(self.adapter, self.adapters)
             resources.callback(self.adl.close)
+            if (BACKEND == "wddm" and self.adapter and self.adapter.vendor_id == VENDOR_INTEL
+                    and not self.adapter.root_display):
+                self.igcl = Igcl(self.adapter, gpu_index)
+                resources.callback(self.igcl.close)
             resources.pop_all()
         self._mac_driver = f"macOS {macos_version()}".strip() if BACKEND == "metal" else ""
         # Native Linux on an AMD or Intel GPU: device metrics from the driver's sysfs (Intel's are
@@ -359,6 +365,8 @@ class Collector:
             # NVML can't describe this GPU, and a sweep of every NVIDIA device costs ~60 ms per device.
             if self.adapter.vendor_id == VENDOR_AMD:
                 nv = self.adl.sample() or self.amdsmi.sample()
+            elif BACKEND == "wddm" and self.adapter.vendor_id == VENDOR_INTEL and self.igcl:
+                nv = self.igcl.sample()
             else:
                 nv = None
         else:
@@ -369,6 +377,12 @@ class Collector:
                 nv = DeviceTelemetry(index=self.gpu_index, source="Windows WDDM")
             nv.util_gpu = round(a.util_gpu)
             nv.util_gpu_source = "Windows WDDM busiest engine"
+        if (BACKEND == "wddm" and self.adapter and self.adapter.vendor_id == VENDOR_INTEL and a
+                and (a.util_enc is not None or a.util_dec is not None)):
+            if nv is None:
+                nv = DeviceTelemetry(index=self.gpu_index, source="Windows WDDM")
+            nv.enc, nv.dec = a.util_enc, a.util_dec
+            nv.video_source = "Windows WDDM busiest encode/decode engine"
         integrated = BACKEND == "wddm" and self.adapter is not None and self.adapter.integrated is True
         total = (nv.mem_total if nv else 0) or (self.adapter.dedicated_vram if self.adapter else 0)
         if integrated:
@@ -412,6 +426,8 @@ class Collector:
                     snap.counter_status, "NVIDIA telemetry stopped after this GPU was re-enabled; "
                                          "restart gputaskman to restore it.")))
             snap.counter_status = " ".join(filter(None, (snap.counter_status, self.adapter.identity_status)))
+            if self.igcl and self.igcl.status:
+                snap.counter_status = " ".join(filter(None, (snap.counter_status, self.igcl.status + ".")))
         if self.drm_card is not None:
             snap.process_status = self.counters.drm.status
             if self.drm_card.intel and nv is not None:
@@ -560,6 +576,8 @@ class Collector:
         with ExitStack() as resources:
             if self.host is not None:
                 resources.callback(self.host.close)
+            if self.igcl is not None:
+                resources.callback(self.igcl.close)
             resources.callback(self.adl.close)
             resources.callback(self.amdsmi.close)
             resources.callback(self.nvml.close)
