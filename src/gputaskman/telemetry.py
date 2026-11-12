@@ -38,3 +38,4 @@ class DeviceTelemetry:
     throttle: list[str] | None = field(default_factory=list)  # None = unreadable (unknown), [] = readable and idle
     compute_cap: str = ""
     source: str = "NVML"
+    util_gpu_source: str = ""  # when load comes from a different provider than other metrics

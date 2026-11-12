@@ -228,6 +228,78 @@ class DeviceSelectionTests(unittest.TestCase):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_windows_integrated_memory_uses_process_ram_not_carveout(self):
+        c = Collector.__new__(Collector)
+        c.adapter = Adapter(1, "Iris Xe", 0x8086, 128 * MiB, 8 * GiB, False, integrated=True)
+        c.adapters = [c.adapter]
+        c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+        c.nvml = Mock(ok=False)
+        counters = GpuCounters.__new__(GpuCounters)
+        counters._query = None
+        data = {
+            "dedicated": [("pid_42_luid_0x0_0x1_phys_0", 111 * MiB),
+                          ("pid_43_luid_0x0_0x1_phys_0", 238 * MiB)],
+            "shared": [("pid_42_luid_0x0_0x1_phys_0", 0),
+                       ("pid_43_luid_0x0_0x1_phys_0", 25 * MiB)],
+            "committed": [("pid_42_luid_0x0_0x1_phys_0", 111 * MiB),
+                          ("pid_43_luid_0x0_0x1_phys_0", 263 * MiB)],
+            "a_dedicated": [("luid_0x0_0x1_phys_0", 0)],
+            "a_shared": [("luid_0x0_0x1_phys_0", 668 * MiB)],
+        }
+        c.counters = counters
+        c.inspector, c.prober = Mock(), Mock()
+        c.inspector.get.side_effect = lambda pid: ProcDetail(pid, f"app{pid}.exe")
+        c.inspector.needs_scan.return_value = False
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)), \
+                patch("gputaskman.collector.BACKEND", "wddm"):
+            s = c.sample()
+            self.assertEqual(s.vram_used, 349 * MiB)
+            self.assertEqual(s.vram_total, 0)
+            self.assertFalse(s.shared_is_spill)
+            result = to_dict(s)
+            self.assertIsNone(result["vram_used"])
+            self.assertIsNone(result["vram_total"])
+            self.assertEqual(result["gpu_memory_system_used"], 349 * MiB)
+            self.assertIsNone(result["processes"][0]["vram_bytes"])
+            self.assertEqual(result["processes"][0]["gpu_memory_system_bytes"], 238 * MiB)
+            text = to_text(s)
+            self.assertIn("GPU memory (system RAM) 349 MB / N/A", text)
+            self.assertIn("GPU RAM", text)
+            output = io.StringIO()
+            Console(file=output, width=200).print(GpuTaskManager().render_device(s))
+            self.assertIn("GPU mem", output.getvalue())
+            self.assertNotIn("free 128 MB", output.getvalue())
+            self.assertNotIn("normalized", output.getvalue())
+            data["dedicated"] = data["dedicated"][:1]
+            self.assertIsNone(c.sample().vram_used)
+
+    def test_windows_device_load_fallback_preserves_vendor_telemetry(self):
+        for vendor, provider, reported, expected in ((0x1002, "AMD ADL", None, 42),
+                                                      (0x1002, "AMD ADL", 17, 17),
+                                                      (0x10de, "NVML", None, 42),
+                                                      (0x10de, "NVML", 17, 17)):
+            with self.subTest(vendor=vendor, reported=reported):
+                c = Collector.__new__(Collector)
+                c.adapter = Adapter(1, "GPU", vendor, GiB, 0, False, (1, 0, 0), integrated=False)
+                c.adapters = [c.adapter]
+                c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+                device = NvDevice(index=0, source=provider, util_gpu=reported, pci_bus="0000:01:00.0", temp=45)
+                c.nvml = Mock(ok=True, driver="", cuda_version="")
+                c.nvml.sample.return_value = [device]
+                c.adl, c.amdsmi = Mock(), Mock()
+                c.adl.sample.return_value = device
+                c.counters = Mock(outside={})
+                c.counters.sample.return_value = ({1: {}}, {1: AdapterGpu(dedicated=0, shared=0, util_gpu=41.6)})
+                c.inspector, c.prober = Mock(), Mock()
+                with patch("gputaskman.collector.BACKEND", "wddm"), \
+                        patch("gputaskman.collector.sys.platform", "win32"):
+                    s = c.sample()
+                self.assertEqual((s.nv.util_gpu, s.nv.temp), (expected, 45))
+                self.assertEqual(bool(s.nv.util_gpu_source), reported is None)
+                if reported is None:
+                    self.assertIn("Windows WDDM busiest engine", to_text(s))
+
     def test_windows_counter_luid_mismatch_is_not_attributed_to_selected_adapter(self):
         c = Collector.__new__(Collector)
         c.adapter = Adapter(0x4bb7, "GPU", 0x10DE, 16 * GiB, 0, False)
@@ -378,11 +450,24 @@ class MemoryTests(unittest.TestCase):
             ("pid_43_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 40.0),
             ("pid_43_luid_0x0_0x1_phys_0_eng_1_engtype_Copy", 80.0),
             ("pid_44_luid_0x0_0x1_phys_0_eng_2_engtype_Compute", 120.0),
+            ("pid_44_luid_0x0_0x2_phys_1_eng_2_engtype_Compute", 19.0),
         ]}
         with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
                 patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
             _, adapters = counters.sample()
         self.assertEqual(adapters[1].util_gpu, 100.0)
+        self.assertEqual(adapters[2].util_gpu, 19.0)
+        data["engine"] = data["engine"][:2] + [
+            ("pid_44_luid_0x0_0x1_phys_1_eng_0_engtype_3D", 10.0)]
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+            self.assertEqual(counters.sample()[1][1].util_gpu, 75.0)
+        data["engine"] = [("pid_42_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 0)]
+        with patch.object(counters, "_read", side_effect=lambda key: data.get(key, [])), \
+                patch("gputaskman.pdh._pdh", SimpleNamespace(PdhCollectQueryData=lambda query: 0)):
+            self.assertEqual(counters.sample()[1][1].util_gpu, 0)
+            data["engine"] = []
+            self.assertNotIn(1, counters.sample()[1])
 
     def test_missing_process_counters_are_not_reported_as_zero(self):
         s = snapshot()
@@ -1454,6 +1539,25 @@ class LlmWantedTests(unittest.TestCase):
 
 
 class UiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_integrated_gpu_labels_and_charts(self):
+        s = snapshot()
+        s.adapter = Adapter(1, "Integrated", 0x8086, 128 * MiB, 8 * GiB, False, integrated=True)
+        s.vram_total, s.vram_used, s.shared_is_spill = 0, 10 * GiB, False
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            async with app.run_test(size=(140, 42)) as pilot:
+                app.apply(s)
+                await pilot.pause()
+                table = app.query_one("#procs")
+                self.assertEqual(table.columns["VRAM"].label.plain, "GPU mem")
+                self.assertEqual(table.columns["Spill"].label.plain, "Shared")
+                self.assertIsNone(app.hist_vram[-1])
+                self.assertIn("GPU memory", str(table.border_subtitle))
+                s.adapter.integrated = False
+                app.apply(s)
+                await pilot.pause()
+                self.assertEqual(table.columns["VRAM"].label.plain, "VRAM")
+
     def setUp(self):
         # These snapshots are NVIDIA/WDDM ones: render them with that backend's charts on every OS (macOS too).
         backend = patch("gputaskman.app.BACKEND", "wddm")

@@ -185,6 +185,30 @@ class AdapterIdentityTests(unittest.TestCase):
                 self.assertIn(str(error), a.identity_status)
                 self.assertIn("DXGI-reported", a.identity_status)
 
+    def test_dxcore_uses_exact_luid_and_preserves_unknown(self):
+        api = Mock()
+        def create(iid, out):
+            out._obj.value = 10
+            return 0
+        api.DXCoreCreateAdapterFactory.side_effect = create
+        released = []
+        def get_adapter(factory, luid, iid, out):
+            self.assertEqual(luid._obj.LowPart, 0x20452)
+            out._obj.value = 20
+            return 0
+        def property_value(adapter, prop, size, out):
+            self.assertEqual((prop, size), (12, 1))
+            out._obj.value = True
+            return 0
+        def vcall(obj, index, *types):
+            return {4: get_adapter, 6: property_value, 2: lambda obj: released.append(obj.value)}[index]
+        with patch.object(dxgi.ctypes, "WinDLL", return_value=api, create=True), \
+                patch.object(dxgi, "_vcall", side_effect=vcall):
+            self.assertTrue(dxgi.adapter_integrated(0x20452))
+        self.assertEqual(released, [20, 10])
+        with patch.object(dxgi.ctypes, "WinDLL", side_effect=OSError("missing"), create=True):
+            self.assertIsNone(dxgi.adapter_integrated(0x20452))
+
     def test_list_explains_failed_identity_lookup(self):
         a = self.adapter()
         a.identity_status = "Windows PnP identity unavailable; name and vendor are DXGI-reported."

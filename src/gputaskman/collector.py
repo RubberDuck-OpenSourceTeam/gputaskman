@@ -138,6 +138,10 @@ class Snapshot:
         return self.host_status.startswith("ok")
 
     @property
+    def windows_integrated(self) -> bool:
+        return self.backend == "wddm" and self.adapter is not None and self.adapter.integrated is True
+
+    @property
     def attributed(self) -> int | None:
         if not self.process_memory_available or self.counter_adapter_matched is False or any(
                 "dedicated" not in p.gpu.available for p in self.procs):
@@ -339,14 +343,24 @@ class Collector:
             # NVML can't describe this GPU, and a sweep of every NVIDIA device costs ~60 ms per device.
             if self.adapter.vendor_id == VENDOR_AMD:
                 nv = self.adl.sample() or self.amdsmi.sample()
-            elif self.adapter.vendor_id == VENDOR_INTEL and BACKEND == "wddm" and a and a.util_gpu is not None:
-                nv = DeviceTelemetry(index=self.gpu_index, source="Windows WDDM", util_gpu=round(a.util_gpu))
             else:
                 nv = None
         else:
             nvs = self.nvml.sample() if self.nvml.ok else []
             nv = select_nv_device(self.adapter, nvs, self.gpu_index, self.adapters)
+        if BACKEND == "wddm" and a and a.util_gpu is not None and (nv is None or nv.util_gpu is None):
+            if nv is None:
+                nv = DeviceTelemetry(index=self.gpu_index, source="Windows WDDM")
+            nv.util_gpu = round(a.util_gpu)
+            nv.util_gpu_source = "Windows WDDM busiest engine"
+        integrated = BACKEND == "wddm" and self.adapter is not None and self.adapter.integrated is True
         total = (nv.mem_total if nv else 0) or (self.adapter.dedicated_vram if self.adapter else 0)
+        if integrated:
+            total = 0  # DXGI's carve-out and shared limit are not a usable GPU-memory capacity.
+        used = int(a.dedicated) if a and a.dedicated is not None else None
+        if integrated:
+            used = (int(sum(g.dedicated for g in procs.values()))
+                    if procs and all("dedicated" in g.available for g in procs.values()) else None)
 
         snap = Snapshot(
             taken=time.time(), adapter=self.adapter, adapters=self.adapters, nv=nv,
@@ -354,9 +368,9 @@ class Collector:
                                         else self.nvml.driver if nv and nv.source == "NVML"
                                         else f"kernel {os.uname().release}" if nv and nv.source == "AMD sysfs" else ""),
             cuda=self.nvml.cuda_version if nv and nv.source == "NVML" else "", vram_total=total,
-            vram_used=int(a.dedicated) if a and a.dedicated is not None else None,
+            vram_used=used,
             shared_used=int(a.shared) if a and a.shared is not None else None, backend=self.backend,
-            shared_is_spill=not (self.drm_card is not None and self.drm_card.integrated),
+            shared_is_spill=not (integrated or (self.drm_card is not None and self.drm_card.integrated)),
         )
 
         snap.host_status = self.host_status
@@ -369,7 +383,7 @@ class Collector:
             elif a is None or a.dedicated is None or a.shared is None:
                 snap.counter_status = ("Some Windows adapter memory counters are unavailable; "
                                        "GPU-PV VMs may not expose them.")
-            if (nv is None and self.adapter.vendor_id == VENDOR_NVIDIA and self.adapter.pci_address
+            if ((nv is None or nv.source == "Windows WDDM") and self.adapter.vendor_id == VENDOR_NVIDIA and self.adapter.pci_address
                     and any(_bdf(b) == self.adapter.pci_address for b in nvml_mod.LOST)):
                 snap.nv_lost = True
                 snap.counter_status = " ".join(filter(None, (

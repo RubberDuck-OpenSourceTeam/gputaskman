@@ -95,6 +95,14 @@ INTEL_MEMORY_NOTE = ("Intel VRAM used is the sum of memory resident in the proce
                      "memory and processes it can't inspect are missing. The total is the size of the card's "
                      "local-memory PCI window, an estimate that can differ from its memory (0 on an integrated "
                      "GPU, whose total is unknown), so free memory is not shown.")
+WINDOWS_INTEGRATED_NOTE = ("Integrated GPU: Local Usage is GPU memory in system RAM, summed over visible "
+                           "process counters, not a device-wide total or unique physical usage. Process samples "
+                           "can overlap or differ in timing. Shared usage is a separate Windows counter and is "
+                           "not necessarily spill. Capacity and free memory are unknown.")
+
+
+def memory_note(s: Snapshot) -> str:
+    return WINDOWS_INTEGRATED_NOTE if s.windows_integrated else intel_memory_note(s)
 
 
 def intel_memory_note(s: Snapshot) -> str:
@@ -118,9 +126,12 @@ def to_dict(s: Snapshot) -> dict:
         item = {
             "pid": p.pid, "host": p.origin if p.host else None, "name": p.name, "kind": p.kind, "runtimes": p.detail.runtimes,
             "started_at": round(p.detail.create_time, 3) or None,  # unknown (protected process, WSL host row) is null
-            "vram_attributed": p.gpu.attributed, "vram_inferred_bytes": p.gpu.inferred,
+            "vram_attributed": None if s.windows_integrated else p.gpu.attributed, "vram_inferred_bytes": p.gpu.inferred,
             "vram_inferred_by": p.gpu.inferred_by or None,
-            "vram_bytes": int(p.gpu.dedicated) if p.gpu.attributed and "dedicated" in p.gpu.available else None,
+            "vram_bytes": (int(p.gpu.dedicated) if not s.windows_integrated and p.gpu.attributed
+                           and "dedicated" in p.gpu.available else None),
+            "gpu_memory_system_bytes": (int(p.gpu.dedicated) if s.windows_integrated and p.gpu.attributed
+                                        and "dedicated" in p.gpu.available else None),
             "vram_resident_bytes": (int(p.gpu.resident_vram) if s.backend == "drm" and not p.host
                                     and p.gpu.resident_vram is not None else None),
             "gtt_resident_bytes": (int(p.gpu.resident_gtt) if s.backend == "drm" and not p.host
@@ -158,11 +169,13 @@ def to_dict(s: Snapshot) -> dict:
     return {
         "taken": s.taken, "gpu": s.adapter.name if s.adapter else None, "driver": s.driver, "cuda": s.cuda,
         "adapter": dataclasses.asdict(s.adapter) if s.adapter else None,
-        "vram_total": s.vram_total or None, "vram_used": s.vram_used, "shared_used": s.shared_used,
+        "vram_total": s.vram_total or None, "vram_used": None if s.windows_integrated else s.vram_used,
+        "gpu_memory_system_used": s.vram_used if s.windows_integrated else None,
+        "shared_used": s.shared_used,
         "attributed": s.attributed, "backend": s.backend, "shared_is_spill": s.shared_is_spill,
         "host_status": s.host_status or None,
         "process_status": s.process_status or None,
-        "memory_note": intel_memory_note(s) or None,
+        "memory_note": memory_note(s) or None,
         "counter_status": s.counter_status or None, "counter_adapter_matched": s.counter_adapter_matched,
         "wsl_split": s.wsl_split or None, "device": nv, "processes": procs,
     }
@@ -186,14 +199,14 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
         out.append(f"{name}{info}  {nv.driver_model if nv else ''}")
         used = gb(s.vram_used) if s.vram_used is not None else "N/A"
         shared = gb(s.shared_used) if s.shared_used is not None else "N/A"
-        memory = f"VRAM {used} / {vram_total_label(s)}"
+        memory = f"{'GPU memory (system RAM)' if s.windows_integrated else 'VRAM'} {used} / {vram_total_label(s)}"
         if s.backend in ("wddm", "drm") or s.host_data:
             memory += f"   shared (in system RAM) {shared}"
         out.append(memory)
     if s.backend == "wsl":
         out.append(wsl_note(s))
-    if intel_memory_note(s):
-        out.append(intel_memory_note(s))
+    if memory_note(s):
+        out.append(memory_note(s))
     if s.counter_status:
         out.append(s.counter_status)
     if nv and s.backend != "metal":
@@ -214,10 +227,14 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
                    f"video {format_metric(nv.video_clock)} MHz  "
                    f"PCIe rx {format_metric(rx, '.0f')} MB/s "
                    f"tx {format_metric(tx, '.0f')} MB/s")
+        if nv.util_gpu_source:
+            out.append(f"GPU load source: {nv.util_gpu_source} (process counters combined per engine).")
     out.append("")
     shown = s.procs[:limit]
     w = max([7] + [len(p.pid_label) for p in shown])  # host PIDs like W:120880 are wider
-    out.append(f"{'PID':>{w}}  {'PROCESS':<24} {'KIND':<10} {'RUNTIME':<24} {'VRAM':>9} {'SPILL':>8} {'PAGED':>8} {'GPU%':>5}  INSIDE")
+    memory_col = "GPU RAM" if s.windows_integrated else "VRAM"
+    shared_col = "SHARED" if s.windows_integrated else "SPILL"
+    out.append(f"{'PID':>{w}}  {'PROCESS':<24} {'KIND':<10} {'RUNTIME':<24} {memory_col:>9} {shared_col:>8} {'PAGED':>8} {'GPU%':>5}  INSIDE")
     for p in shown:
         wddm = has_wddm_counters(s, p)
         spill = gb(p.gpu.shared) if has_spill_counters(s, p) and p.gpu.shared >= 1 << 20 else ""
@@ -257,12 +274,12 @@ def to_text(s: Snapshot, limit: int = 30) -> str:
             path_args = [m for m in p.detail.models if "path-arg" in m.sources]
             if path_args:
                 out.append("")
-                out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+                out.append(f"== {p.name} ({p.pid_label})  {memory_col} {vram_label(p.gpu)}")
                 for m in path_args:
                     out.append(f"   file: {m.store_name or m.path}  ({gb(m.size)})  evidence: {m.evidence}")
             continue
         out.append("")
-        out.append(f"== {p.name} ({p.pid_label})  VRAM {vram_label(p.gpu)}")
+        out.append(f"== {p.name} ({p.pid_label})  {memory_col} {vram_label(p.gpu)}")
         for i, g in enumerate(p.llm.models):
             kind = p.llm.kind_label(i)
             ev = p.llm.files[i].evidence if i < len(p.llm.files) else ""

@@ -31,6 +31,8 @@ class _GUID(ctypes.Structure):
 
 
 _IID_IDXGIFactory1 = _GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+_IID_DXCORE_FACTORY = _GUID(0x78ee5945, 0xc36e, 0x4b13, (ctypes.c_ubyte * 8)(0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06))
+_IID_DXCORE_ADAPTER = _GUID(0xf0db4c7f, 0xfe5a, 0x42a2, (ctypes.c_ubyte * 8)(0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e))
 VENDOR_NVIDIA = 0x10DE
 VENDOR_AMD = 0x1002
 VENDOR_INTEL = 0x8086
@@ -50,6 +52,7 @@ class Adapter:
     pci_address: tuple[int, int, int] | None = None
     device_instance_id: str = ""
     identity_status: str = ""
+    integrated: bool | None = None  # DXCore IsIntegrated; None when unavailable
 
     @property
     def root_display(self) -> bool:
@@ -65,6 +68,34 @@ class Adapter:
 def _vcall(obj: ctypes.c_void_p, index: int, restype, *argtypes):
     vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
     return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+
+def adapter_integrated(luid: int) -> bool | None:
+    """Query DXCore for the same LUID; an unsupported query is unknown, not discrete."""
+    factory, adapter = ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        dxcore = ctypes.WinDLL("dxcore")
+        dxcore.DXCoreCreateAdapterFactory.argtypes = [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+        dxcore.DXCoreCreateAdapterFactory.restype = ctypes.c_long
+        if dxcore.DXCoreCreateAdapterFactory(ctypes.byref(_IID_DXCORE_FACTORY), ctypes.byref(factory)) != 0:
+            return None
+        key = _LUID(luid & 0xffffffff, ctypes.c_int32(luid >> 32).value)
+        get_adapter = _vcall(factory, 4, ctypes.c_long, ctypes.POINTER(_LUID),
+                             ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))
+        if get_adapter(factory, ctypes.byref(key), ctypes.byref(_IID_DXCORE_ADAPTER), ctypes.byref(adapter)) != 0:
+            return None
+        value = ctypes.c_bool()
+        get_property = _vcall(adapter, 6, ctypes.c_long, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p)
+        if get_property(adapter, 12, ctypes.sizeof(value), ctypes.byref(value)) != 0:
+            return None
+        return value.value
+    except (OSError, AttributeError):
+        return None
+    finally:
+        if adapter:
+            _vcall(adapter, 2, wintypes.ULONG)(adapter)
+        if factory:
+            _vcall(factory, 2, wintypes.ULONG)(factory)
 
 
 class _OpenAdapter(ctypes.Structure):
@@ -243,6 +274,10 @@ def enumerate_adapters(*, strict: bool = False) -> list[Adapter]:
                         software=bool(desc.Flags & 2),
                     )
                     _identify_adapter(found)
+                    found.integrated = adapter_integrated(luid)
+                    if found.integrated is None:
+                        found.identity_status = " ".join(filter(None, (found.identity_status,
+                            "DXCore integrated GPU classification unavailable; memory type is unverified.")))
                     if not found.root_display:
                         found.pci_address = adapter_pci_address(luid)
                     out.append(found)

@@ -82,6 +82,20 @@ available, the device GPU activity is the busiest WDDM engine after combining it
 Intel temperature, power, clocks, and memory activity are not currently available on Windows.
 Arc B580 behavior is covered by mocked counters but has not been validated on Intel hardware.
 
+On Windows integrated GPUs, DXCore identifies the adapter by LUID. The GPU memory column is
+`Local Usage` in system RAM, and the header sums the available process counters; it is not a
+device-wide total or unique physical usage. Process samples can overlap or differ in timing.
+The firmware carve-out is not a usable capacity, so capacity, free memory and
+the memory percentage stay unknown. The separate shared-memory counter is not necessarily spill;
+fallback process counters can double-count shared buffers. In JSON, these values are
+`gpu_memory_system_used` and per-process `gpu_memory_system_bytes`; the corresponding VRAM fields
+are null. If DXCore cannot classify the adapter, the output reports that its memory type is unverified.
+This integrated-GPU behavior is tested with mocked counters, not validated on Iris Xe hardware.
+
+On any Windows GPU, when vendor GPU utilization is unavailable, the device load falls back to the
+busiest WDDM engine: process percentages are summed per physical engine and capped at 100%.
+The output identifies this source; an unavailable engine counter remains N/A.
+
 Install [Git for Windows](https://git-scm.com/downloads/win) and
 [uv](https://docs.astral.sh/uv/getting-started/installation/) if needed. With WinGet:
 
@@ -906,6 +920,7 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 |---|---|---|
 | Process list, command line, listening ports | under 1 ms | Once per process / every 5 s |
 | Windows adapter discovery (DXGI + exact-LUID PnP identity + PCI location, no telemetry sample) | ~0.86 ms median, 2.60 ms max in 30 warm reads, 26.1 ms first/cold call (Windows 11 build 28000, RTX Spark N1X, driver 32.0.16.2114); same machine without the PnP probe: ~0.36 ms median | Once at startup; TUI rediscovery every 5 s. PnP uses fixed buffers, one interface lookup per adapter and at most two name-property reads, no path/device enumeration or retries. Synchronous OS calls are not a hard latency bound. Other drivers, virtual displays and multi-GPU laptops unmeasured; provider reconstruction has additional driver-dependent cost |
+| DXCore integrated classification | 0.452 ms median, 0.948 ms max in 100 warm queries on Windows with RTX 4080 SUPER; other adapters unmeasured | One exact-LUID query per adapter on discovery; unknown if unavailable |
 | Windows NVML handle reacquisition (no telemetry sample) | ~8.7 ms median, 9.3 ms max in 30 reads (Windows 11 build 26340, RTX 4080 SUPER, NVIDIA 630.20) | Every 5 s per active collector; retries initialization after NVML session-loss errors. Other drivers unmeasured |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
 | Model-path argument fallback | 0.14 ms median / 0.20 ms max for 256 non-model arguments; 5.51 / 6.58 ms for 16 local GGUF paths; 0.18 / 0.62 ms for 16 missing paths (30 warm reads, Windows 11 build 26340, x64, Python 3.13.17; synthetic files, no GPU workload). First 16-file call: 7.74 ms | Same cached scan cadence as memory maps; at most 256 tokens and 16 candidate paths, no directory walk or full GGUF headers. Counts bound work, not synchronous filesystem latency; other platforms and network filesystems unmeasured |

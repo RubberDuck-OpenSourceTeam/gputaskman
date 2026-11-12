@@ -23,7 +23,7 @@ from .llm import gb, redact_cmdline
 from .nvml import NvDevice, format_metric
 from .recovery import LiveCollectors
 from .report import (DRM_RESIDENT_NOTE, METAL_NOTE, WSL_EMPTY, drm_note, has_engine_counters, has_spill_counters, has_wddm_counters,
-                     inferred_note, intel_memory_note, vram_label, vram_total_label, wsl_note)
+                     inferred_note, intel_memory_note, memory_note, vram_label, vram_total_label, wsl_note)
 
 KIND_STYLE = {
     "LLM": "bold magenta", "decision": "bold orchid", "decision?": "orchid",
@@ -116,10 +116,13 @@ NVIDIA driver, owns video memory, so NVML can't attribute it to processes. The W
 
 **dwm.exe looks huge elsewhere?** Windows' per-process "Dedicated Usage" counts every surface a
 process can *see*, so dwm can show nearly the whole card. VRAM here is what's charged to each
-process ("Local Usage" when available). The adapter counter is the total, not the sum of rows.
+process ("Local Usage" when available). On discrete GPUs the adapter counter is the total, not the sum of rows.
+On a Windows integrated GPU, Local Usage is system RAM; the header sums process counters, not a device total,
+and capacity and free space are unknown.
 
 **SPILL** = GPU-accessible system RAM. This can include pinned host buffers or intentional
-allocations, not just overflow. Large usage under VRAM pressure can indicate fallback;
+allocations, not just overflow. On an integrated GPU it is labeled Shared, not Spill.
+Large usage under VRAM pressure can indicate fallback;
 the counter alone does not prove it.
 
 **PAGED** = max(Total Committed - Local Usage - Non Local Usage, 0). This is an estimate of
@@ -380,6 +383,9 @@ class GpuTaskManager(App):
                 self.selected_key = self.selected_key[2:] if self.selected_key.startswith("0:") else None
         self.snapshots = snapshots
         table = self.query_one("#procs", DataTable)
+        integrated = any(s.windows_integrated for s in snapshots)
+        table.columns["VRAM"].label = Text("GPU mem" if integrated else "VRAM")
+        table.columns["Spill"].label = Text("Shared" if integrated else "Spill")
         if multi and "GPU" not in table.columns:
             table.add_column("GPU", key="GPU")
         elif not multi and "GPU" in table.columns:
@@ -432,12 +438,15 @@ class GpuTaskManager(App):
     def render_dashboard(self) -> None:
         amd = bool(self.snapshots[0].adapter and self.snapshots[0].adapter.vendor_id == 0x1002)
         clock_label = "SM/GFX clock" if len(self.snapshots) > 1 else "GFX clock" if amd else "SM clock"
-        if getattr(self, "_clock_label", None) != clock_label:
-            self._clock_label = clock_label
+        memory_label = "GPU memory" if any(s.windows_integrated for s in self.snapshots) else "VRAM"
+        labels = (clock_label, memory_label)
+        if getattr(self, "_chart_labels", None) != labels:
+            self._chart_labels = labels
             selector = self.query_one("#chart-mode", Select)
             selected = selector.value
             selector.set_options([("All charts", -1), *(
-                (clock_label if self.CHARTS[index] == "SM clock" else self.CHARTS[index], index)
+                (clock_label if self.CHARTS[index] == "SM clock" else
+                 memory_label if self.CHARTS[index] == "VRAM" else self.CHARTS[index], index)
                 for index in self.available_charts)])
             selector.value = selected
         self._amd_chart_labels = amd
@@ -541,7 +550,7 @@ class GpuTaskManager(App):
         other = max(s.vram_used - attributed * scale, 0) if s.vram_used is not None else 0
         parts.append((other, "grey35"))
         width = max(min(self.size.width - 40, 90), 20)
-        vram = Text("GPU mem " if s.backend == "metal" else "VRAM ")
+        vram = Text("GPU mem " if s.backend == "metal" or s.windows_integrated else "VRAM ")
         vram.append_text(stacked_bar(parts, s.vram_total, width))
         used_label = gb(s.vram_used) if s.vram_used is not None else "N/A"
         vram.append(f" {used_label} / {vram_total_label(s)}", style="bold")
@@ -562,8 +571,10 @@ class GpuTaskManager(App):
             legend.append("\n     " + wsl_note(s), style="grey62")
         if s.backend == "metal":
             legend.append("\n     " + METAL_NOTE, style="grey62")
-        if intel_memory_note(s):
-            legend.append("\n     " + intel_memory_note(s), style="grey62")
+        if memory_note(s):
+            legend.append("\n     " + memory_note(s), style="grey62")
+        if nv and nv.util_gpu_source:
+            legend.append("\n     GPU load: " + nv.util_gpu_source + " (process counters combined per engine).", style="grey62")
         if s.counter_status:
             legend.append("\n     " + s.counter_status, style="grey62")
         if s.process_status:
@@ -671,6 +682,8 @@ class GpuTaskManager(App):
             values, scale, unit, style = self.chart_series(index, self.snap.nv)
             current = values[-1] if values else None
             name = self.CHARTS[index]
+            if name == "VRAM" and self.snap.windows_integrated:
+                name = "GPU mem"
             if getattr(self, "_amd_chart_labels", False) and name == "SM clock":
                 name = "GFX clock"
             cell = Text(f"{name:<12} ", style=style)
@@ -763,7 +776,12 @@ class GpuTaskManager(App):
                 t.move_cursor(row=t.get_row_index(keep), animate=False, scroll=False)
             except Exception:
                 pass
-        t.border_subtitle = f"sort: {self.sorts[self.sort_idx][0]}  ·  {'all' if self.show_all else 'top'} processes"
+        sort_label = self.sorts[self.sort_idx][0]
+        if sort_label == "VRAM" and any(snap.windows_integrated for snap in self.snapshots):
+            sort_label = "GPU memory"
+        elif sort_label == "spill" and any(snap.windows_integrated for snap in self.snapshots):
+            sort_label = "shared"
+        t.border_subtitle = f"sort: {sort_label}  ·  {'all' if self.show_all else 'top'} processes"
         if s.backend == "wsl" and not any(not r.host for r in s.procs):
             t.border_subtitle = WSL_EMPTY
 
@@ -786,7 +804,8 @@ class GpuTaskManager(App):
         e = r.gpu.engines
         wddm = has_wddm_counters(s, r)
         engines = " ".join(f"{k} {v:.0f}%" for k, v in e.items() if v >= 0.5) or "idle"
-        hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   spill(RAM) ",
+        hdr = Text.assemble(("GPU memory (system RAM) " if s.windows_integrated else "VRAM ", "bold"),
+                            (vram_label(r.gpu), "bold"), "   shared(RAM) " if s.windows_integrated else "   spill(RAM) ",
                             (gb(r.gpu.shared) if has_spill_counters(s, r) else "n/a",
                              "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill else ""),
                             "   paged(est) ", gb(r.gpu.paged_out) if wddm and r.gpu.paged_available else "n/a",
@@ -880,7 +899,12 @@ class GpuTaskManager(App):
             for n in v.notes:
                 out.append(Text("• " + n, style="bold red" if n.startswith("!") else "grey70"))
         else:
-            out.append(Text(EXPLAIN.get(r.kind, ""), style="grey70"))
+            explanation = EXPLAIN.get(r.kind, "")
+            if s.windows_integrated and r.kind == "compositor":
+                explanation = ("Desktop Window Manager: its own back buffers and composed images. Windows "
+                               "Local Usage is reported in system RAM on this integrated GPU; process "
+                               "samples can overlap or differ in timing.")
+            out.append(Text(explanation, style="grey70"))
             for m in r.detail.models:
                 kind = f", {m.kind_label}" if m.kind_label else ""
                 out.append(Text(f"file: {m.store_name or m.path}  ({gb(m.size)}, {m.evidence}{kind})", style="magenta"))
