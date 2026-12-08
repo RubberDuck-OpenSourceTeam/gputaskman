@@ -15,7 +15,8 @@ from .adl import Adl
 from .dxgi import (VENDOR_AMD, VENDOR_NVIDIA, VENDOR_HUAWEI, VENDOR_INTEL, VENDOR_QUALCOMM, Adapter,
                   adapter_driver_version)
 from .handy import HandyEvidence, inspect_handy
-from .llm import LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled
+from .llm import (SIDE_KINDS, LlmView, ServerProber, api_key, build_view, gb, ollama_log_path, sleep_idle_enabled,
+                  under_vram_pressure)
 from .vllm_endpoints import EndpointReading
 from . import nvml as nvml_mod
 from .nvml import Nvml, NvDevice
@@ -96,7 +97,7 @@ class ProcRow:
         if self.llm and self.llm.models:
             parts = []
             for i, g in enumerate(self.llm.models):
-                if g.kind in ("vision projector", "LoRA adapter"):
+                if g.kind in SIDE_KINDS:
                     parts.append(f"+{g.kind}")
                 else:
                     parts.append(f"{self.llm.label(i)} {g.params_label} {g.quant}")
@@ -148,6 +149,25 @@ class Snapshot:
     @property
     def host_data(self) -> bool:
         return self.host_status.startswith("ok")
+
+    @property
+    def vram_free(self) -> int | None:
+        """Free VRAM as the device view derives it; None when unknown. Where NVML is the memory source only its
+        own free reading counts (its used can include driver-reserved memory); Intel's total is a PCI window."""
+        nv = self.nv
+        if self.vram_used is None or not self.vram_total or (
+                self.backend == "drm" and nv is not None and nv.source == "Intel sysfs"):
+            return None
+        if self.backend == "nvml" or (self.backend == "wsl" and (
+                (self.adapter is not None and self.adapter.vendor_id == VENDOR_NVIDIA)
+                or (nv is not None and nv.source == "NVML"))):
+            return nv.mem_free if nv is not None and nv.source == "NVML" else None
+        return max(int(self.vram_total - self.vram_used), 0)
+
+    @property
+    def vram_pressure(self) -> bool:
+        """Nearly full, or free VRAM unknown: shared memory of its processes may be spill."""
+        return under_vram_pressure(self.vram_free, self.vram_total)
 
     @property
     def attributed(self) -> int | None:
@@ -251,6 +271,8 @@ class Collector:
     _mac_driver = ""  # "macOS 26.3.1" on the metal backend, read once at startup
     SCAN_BUDGET = 0.15  # seconds of memory-map scanning per sample; leftovers wait for the next sample
     drm_card = None  # the selected GPU's AMD or Intel card, when it is one (drm.DrmCard)
+    _integrated_keys: frozenset = frozenset()  # DRM cards that are integrated GPUs
+    _unread_keys: frozenset = frozenset()  # discrete DRM cards whose processes this collector doesn't read
     ascend = None  # AscendCounters, when LinuxCounters owns one
     ascend_chip = None  # the selected GPU's Ascend chip, when it is one (ascend.AscendChip)
 
@@ -291,6 +313,8 @@ class Collector:
         if drm is not None and self.adapter and self.adapter.vendor_id != VENDOR_NVIDIA:
             self.drm_card = next((c for c in drm.cards if c.key == self.adapter.luid
                                   and c.vendor_id == self.adapter.vendor_id), None)
+        if drm is not None:
+            self._note_drm_cards(drm.cards, read=self.drm_card is not None)
         if drm is not None and self.drm_card is None:
             self.counters.drm = None  # an NVIDIA GPU is shown: don't walk every process's fds for nothing
         elif drm is not None:
@@ -614,10 +638,15 @@ class Collector:
             unproven_owner = snap.backend == "nvml" and bool(row.gpu.inferred_by)
             held = 0 if unproven_owner else (
                 (row.gpu.shown_vram or 0) + (0 if snap.shared_is_spill else (row.gpu.shared or 0)))
+            # An integrated GPU (where shared memory is not spill) holds system RAM: it is no peer in a split.
+            other_vram, other_gpus, unread, unknown = (self._other_gpu_vram(per_luid, luid, row.pid, adapters)
+                                                       if snap.shared_is_spill else (0, 0, 0, 0))
             row.llm = build_view(row.detail, held, row.gpu.shared if snap.shared_is_spill else 0,
                                  own or host, log, host=host if own else None,
                                  attributed=row.gpu.shown_vram is not None and not unproven_owner,
-                                 server_source="process" if own else "parent" if host else None)
+                                 server_source="process" if own else "parent" if host else None,
+                                 other_gpu_vram=other_vram, other_gpus=other_gpus, unread_gpus=unread,
+                                 unknown_gpus=unknown, vram_free=snap.vram_free, vram_total=snap.vram_total)
             locked = None if own else self.prober.locked_port(ports, key, kind=kind, origin=own_origin)
             if locked:
                 why = ("rejected the key from the launch arguments" if key else
@@ -630,6 +659,69 @@ class Collector:
 
         self.inspector.prune(set(procs))
         return snap
+
+    def _note_drm_cards(self, cards: list, read: bool) -> None:
+        """Remember which DRM cards are integrated GPUs, and, when this collector doesn't read DRM processes
+        (an NVIDIA GPU is shown) or a discrete card lacks per-process VRAM counters (radeon), which discrete
+        cards it can't see a process's VRAM on."""
+        self._integrated_keys = frozenset(c.key for c in cards if c.integrated)
+        self._unread_keys = frozenset(
+            c.key for c in cards if not c.integrated and (not read or getattr(c, "driver", None) == "radeon")
+        )
+
+    def _other_gpu_vram(self, per_luid: dict, luid: int, pid: int,
+                        adapters: dict | None = None) -> tuple[int, int, int, int]:
+        """Measured VRAM the same process holds on the other discrete GPUs, on how many (llama.cpp
+        --tensor-split), how many other discrete GPUs it wasn't read on, and on how many it is listed
+        with VRAM that is not measured (hidden by the driver, or an inferred owner): unknown there, not zero.
+        An integrated GPU's system memory is not VRAM held here."""
+        total, gpus, unread, unknown = 0, 0, 0, 0
+        counters = getattr(self, "counters", None)
+        status = getattr(counters, "process_status", None)
+        failed = status if isinstance(status, dict) else {}
+        host_procs = getattr(counters, "host_procs", None)
+        unresolved = host_procs if isinstance(host_procs, dict) else {}
+        dedicated_missing = getattr(counters, "dedicated_counter_missing", False) is True
+        fallbacks = getattr(counters, "fallback_counters", None)
+        dedicated_fallback = isinstance(fallbacks, set) and "dedicated" in fallbacks
+        tcc_selected = isinstance(self.adapter, TccAdapter) or isinstance(counters, TccCounters)
+        for adapter in self.adapters:
+            if (adapter.luid == luid or getattr(adapter, "integrated_gpu", False)
+                    or adapter.luid in self._integrated_keys):
+                continue
+            # TccCounters reads only its selected GPU, and Windows PDH never covers TCC/MCDM peers.
+            if (adapter.luid in self._unread_keys or adapter.luid in failed
+                    or tcc_selected or isinstance(adapter, TccAdapter) or dedicated_missing):
+                unread += 1
+                continue
+            peer_adapter = adapters.get(adapter.luid) if adapters is not None else None
+            if adapter.luid not in per_luid:
+                # On WDDM, PDH omits an adapter from per_luid when no process counter matched it; only a
+                # measured < 1 MiB adapter dedicated total from the same sample shows that peer is empty.
+                if (BACKEND == "wddm" and not dedicated_fallback
+                        and peer_adapter is not None
+                        and peer_adapter.dedicated is not None and peer_adapter.dedicated < MiB):
+                    continue
+                unread += 1
+                continue
+            peer_procs = per_luid[adapter.luid]
+            g = peer_procs.get(pid)
+            if g is None:
+                if dedicated_fallback:
+                    unread += 1
+                elif (BACKEND == "wddm" and peer_adapter is not None
+                        and peer_adapter.dedicated is not None and peer_adapter.dedicated >= MiB
+                        and not any("dedicated" in p.available for p in peer_procs.values())):
+                    unread += 1
+                elif unresolved.get(adapter.luid):
+                    unknown += 1
+                continue
+            if not g.attributed or "dedicated" not in g.available:
+                unknown += 1
+            elif g.dedicated >= MiB:
+                total += int(g.dedicated)
+                gpus += 1
+        return total, gpus, unread, unknown
 
     def _add_host_rows(self, snap: Snapshot) -> None:
         """Windows processes on this GPU, plus the WSL VM itself (vmwp.exe: the exact total of Linux VRAM)."""

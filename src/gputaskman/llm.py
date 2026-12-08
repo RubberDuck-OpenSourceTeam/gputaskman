@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-from .gguf import GgufInfo, is_gguf, read_gguf
+from .gguf import GgufInfo, is_gguf, merge_split, read_gguf, split_key
 from .procinfo import SECRET_FLAGS, MappedModel, ProcDetail, file_key, make_model, target_path
 
 MiB = 1 << 20
@@ -730,6 +730,8 @@ class Segment:
 class LlmView:
     models: list[GgufInfo] = field(default_factory=list)
     files: list[MappedModel] = field(default_factory=list)  # evidence for models[i] (same order)
+    # the files whose evidence files[i] combines: one, or the parts of a split model the process was seen using
+    source_files: list[list[str]] = field(default_factory=list)
     other_files: list[MappedModel] = field(default_factory=list)
     flags: dict = field(default_factory=dict)
     server: ServerInfo | None = None
@@ -742,6 +744,7 @@ class LlmView:
     kv_per_token: int | None = None
     kv_type: str = "f16"
     n_ctx: int | None = None
+    spread: bool = False  # process holds measured VRAM on other discrete GPUs; segments show this GPU's share
 
     def label(self, i: int) -> str:
         """Best human name for models[i]: model-store name, else GGUF basename/name."""
@@ -758,6 +761,18 @@ class LlmView:
             return f.kind_label
         return g.kind + (f" ({g.decision_type})" if g.decision_type else "")
 
+    def observed_files(self, i: int) -> list[str]:
+        """The files models[i]'s evidence was seen on. A split model is named by its first part, which the
+        process need not have been seen using."""
+        if i < len(self.source_files):
+            return self.source_files[i]
+        return [self.files[i].path] if i < len(self.files) else [self.models[i].path]
+
+    def file_label(self, i: int) -> str:
+        paths = self.observed_files(i)
+        more = len(paths) - 1
+        return os.path.basename(paths[0]) + (f" +{more} part{'s' if more > 1 else ''}" if more else "")
+
 
 def gb(n: float) -> str:
     if abs(n) >= 1 << 30:
@@ -765,7 +780,17 @@ def gb(n: float) -> str:
     return f"{n / MiB:.0f} MB"
 
 
-LOG_HISTORY_LABEL = "Load-log history (runtime-reported; not current residency or allocation)"
+# A GPU with less free VRAM than this share of its total is under high VRAM utilization, where shared
+# memory is highlighted as a warning (the counter alone cannot distinguish fallback from pinned buffers).
+VRAM_PRESSURE_FREE_FRACTION = 0.10
+
+
+def under_vram_pressure(free: float | None, total: float | None) -> bool:
+    """Whether free VRAM is below the warning threshold (or unknown) for highlighting shared GPU memory."""
+    return free is None or not total or free < total * VRAM_PRESSURE_FREE_FRACTION
+
+
+LOG_HISTORY_LABEL ="Load-log history (runtime-reported; not current residency or allocation)"
 
 
 def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
@@ -785,7 +810,8 @@ def log_buffer_text(record: LoggedBuffer, process_start: float) -> str:
     return f"{record.device} {record.kind}: {size} at {when}"
 
 
-_SIDE_KINDS = ("vision projector", "LoRA adapter")
+# Files loaded beside a model; the PLE table is an input embedding that llama.cpp keeps on the CPU.
+SIDE_KINDS = ("vision projector", "LoRA adapter", "per-layer embeddings")
 
 
 def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: ServerInfo | None,
@@ -812,18 +838,32 @@ def _merge_api(files: list[MappedModel], server: ServerInfo | None, host: Server
                 if om["name"] in names:
                     f.add_source("api")
                     matched.append(om)
-    lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
-    primary = [f for f in files if f.has_model_evidence and f.kind not in _SIDE_KINDS]
-    if lms and lms.models_complete and len(lms.models) == 1 and len(primary) == 1:
-        # LM Studio keys don't map to paths; only pair a complete one-to-one listing.
-        primary[0].add_source("api")
-        matched.append(lms.models[0])
     return matched
+
+
+def _match_lmstudio(v: LlmView, server: ServerInfo | None, host: ServerInfo | None) -> list[dict]:
+    """LM Studio keys don't map to paths; only pair a complete one-to-one listing. A split model is one model."""
+    lms = host if host and host.kind == "lmstudio" else (server if server and server.kind == "lmstudio" else None)
+    if not lms or not lms.models_complete or len(lms.models) != 1:
+        return []
+    primary = [f for g, f in zip(v.models, v.files) if g.kind not in SIDE_KINDS]
+    primary += [f for f in v.other_files if f.has_model_evidence and f.kind not in SIDE_KINDS]
+    if len(primary) != 1:
+        return []
+    primary[0].add_source("api")
+    return [lms.models[0]]
 
 
 def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | None,
                log_path: str | None = None, host: ServerInfo | None = None, attributed: bool = True,
-               server_source: str | None = None) -> LlmView:
+               server_source: str | None = None, other_gpu_vram: float = 0, other_gpus: int = 0,
+               unread_gpus: int = 0, unknown_gpus: int = 0, vram_free: float | None = None,
+               vram_total: float | None = None) -> LlmView:
+    """The breakdown of `vram`, this process's memory on one GPU. `other_gpu_vram` is what the same process
+    holds (measured) on `other_gpus` other GPUs: a model split across GPUs is compared with all of it.
+    `unread_gpus` other GPUs were not read, and on `unknown_gpus` others the process is listed with VRAM
+    that is not measured, so what the process holds there is unknown.
+    `vram_free` and `vram_total` describe the GPU; unknown free VRAM keeps shared memory flagged."""
     v = LlmView(flags=parse_flags(d.cmdline), server=server, host=host,
                 server_source=(server_source or "process") if server else None)
     if server and server.kind == "llama-server" and (note := sleep_note(server)):
@@ -855,16 +895,51 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         v.notes.append("Foundry Local daemon signature only; no unambiguous loaded-model API report is available.")
     files = [dataclasses.replace(m, sources=list(m.sources)) for m in d.models]  # cached details stay untouched
     matched = _merge_api(files, server, host, d.pid)
+    split_models: dict[object, int] = {}  # first part's file key -> index in v.models
     for m in files:
         if not m.has_model_evidence:
             v.other_files.append(m)
             continue
         g = read_gguf(m.path) if m.gguf else None
+        if g is not None and g.error:
+            v.notes.append(f"{os.path.basename(m.path)}: the GGUF header could not be read ({g.error}); "
+                           "it adds no weights or KV-cache estimate.")
+        first = split_key(g) if g is not None else None
+        if first is not None:
+            key = file_key(first)
+            if key in split_models:  # another part of a model already listed: its evidence counts for the model
+                i = split_models[key]
+                for source in m.sources:
+                    v.files[i].add_source(source)
+                v.source_files[i].append(m.path)
+                continue
+            split_models[key] = len(v.models)
+            g = merge_split(g)  # one entry for the whole model, whichever of its part files this is
         if g is not None and not g.error:
             v.models.append(g)
             v.files.append(m)
+            v.source_files.append([m.path])
         else:
             v.other_files.append(m)
+    matched += _match_lmstudio(v, server, host)
+    for i, g in enumerate(v.models):
+        if g.split_parts:  # the parts the process was seen using, in part order (the numbers are zero-padded)
+            v.source_files[i].sort(key=os.path.basename)
+        if g.split_part and not g.split_complete:
+            details = []
+            if g.split_unreadable:
+                bad = [os.path.basename(p) for p in g.split_unreadable]
+                details.append(f"{', '.join(bad)} could not be read")
+            if g.split_mismatched:
+                names = [os.path.basename(p) for p in g.split_mismatched]
+                details.append(f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} left out because "
+                               f"{'its' if len(names) == 1 else 'their'} split.no or split.count does not match")
+            if g.split_first_missing:
+                details.append("part 1 was not read, so model metadata (architecture, layer count, quant, "
+                               "context length, and KV-cache estimate) is unavailable")
+            extra = "; " + "; ".join(details) if details else ""
+            v.notes.append(f"Split GGUF: {max(len(g.split_parts), 1)} of {g.split_count} part files found next to "
+                           f"{os.path.basename(g.path)}{extra}; model size and weights cover only the parts found.")
 
     if not log_path and v.flags.get("log_file"):
         log_path = target_path(d.pid, v.flags["log_file"])  # --log-file is relative to the server's cwd
@@ -885,21 +960,43 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
         for om in matched or (server.models if server and server.kind == "ollama" else []):
             if om.get("ctx"):
                 v.n_ctx = v.n_ctx or om["ctx"]
-    primaries = [g for g in v.models if g.kind not in _SIDE_KINDS]
+    primaries = [g for g in v.models if g.kind not in SIDE_KINDS]
     no_kv = bool(primaries) and all(not g.causal for g in primaries)
 
     total = int(vram) if attributed else None  # None: the OS can't say how much VRAM this process holds
     ngl = v.flags.get("ngl") if len(v.models) == 1 else None
     weights = sum(g.gpu_weight_bytes(ngl) for g in v.models if g.kind != "LoRA adapter")
     weights += sum(g.tensor_bytes for g in v.models if g.kind == "LoRA adapter")
-    if total is not None and weights > total * 1.03 and total > 0:
-        v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(total)} of VRAM: "
+    held = total + int(other_gpu_vram) if total is not None and other_gpus else total
+    spread = total is not None and other_gpus > 0 and other_gpu_vram > 0
+    v.spread = spread
+    if spread:
+        v.notes.append(f"This process also holds {gb(other_gpu_vram)} of VRAM on {other_gpus} other "
+                       f"GPU{'s' if other_gpus > 1 else ''}; model weights are compared with its VRAM on all of "
+                       "them. How weights and KV cache divide between the GPUs is not measured: the segments "
+                       "estimate this GPU's share in proportion to the process's VRAM on each GPU.")
+    short = held is not None and weights > held * 1.03 and held > 0
+    if short:
+        where = f" on {other_gpus + 1} GPUs" if held != total else ""
+        v.notes.append(f"Weights need ~{gb(weights)} but the process holds {gb(held)} of VRAM{where}: "
                        "partial offload, paging, or placement on another GPU may explain the gap.")
-        weights = total
+    left_out = "the weights check and this GPU's share leave" if spread else "the weights check leaves"
+    if unread_gpus and (short or spread):
+        v.notes.append(f"This process's VRAM on {unread_gpus} other GPU{'s' if unread_gpus > 1 else ''} is not "
+                       f"read while this GPU is shown, so it is unknown, not zero, and {left_out} it out.")
+    if unknown_gpus and (short or spread):
+        v.notes.append(f"This process's VRAM on {unknown_gpus} other GPU{'s' if unknown_gpus > 1 else ''} is not "
+                       "measured (the driver hides it, or its owner is not proven), so it is unknown, not zero, "
+                       f"and {left_out} it out.")
+    kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
+    share = ", this GPU's share" if spread else ""
+    if spread:  # layers, and the KV cache of each layer, are divided between the GPUs
+        weights, kv = weights * total // held, kv * total // held
+    if total is not None and weights > total:
+        weights = total  # the segments describe this GPU's VRAM only
     if weights:
         label = "weights" if len(v.models) == 1 else f"weights ({len(v.models)} files)"
-        v.segments.append(Segment(label, weights, "weights"))
-    kv = v.kv_per_token * v.n_ctx if (v.kv_per_token and v.n_ctx) else 0
+        v.segments.append(Segment(label + (f"{share} (est.)" if spread else ""), weights, "weights"))
     rest = total - weights if total is not None else None
     if rest is None:
         if kv:
@@ -909,7 +1006,8 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
                        "segments are estimates from the model file and launch flags.")
     elif kv and kv <= rest:
         swa = main.sliding_window if main else None
-        v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}", kv, "kv"))
+        v.segments.append(Segment(f"KV cache ({v.n_ctx:,} ctx, {v.kv_type}) est.{' max' if swa else ''}{share}",
+                                  kv, "kv"))
         if swa:
             v.notes.append(f"Sliding-window attention ({swa} tokens): most layers keep a short KV window, "
                            "so the real KV cache is smaller than this estimate.")
@@ -929,9 +1027,24 @@ def build_view(d: ProcDetail, vram: float, shared: float, server: ServerInfo | N
     if main and v.kv_per_token:
         v.notes.append(f"KV cost {v.kv_per_token / 1024:.0f} KB/token ({v.kv_type}): "
                        f"4k ctx = {gb(v.kv_per_token * 4096)}, 32k ctx = {gb(v.kv_per_token * 32768)}.")
-    if shared > 256 * MiB:
+        recurrent = main.recurrent_layers
+        if recurrent and any(recurrent):
+            attn = recurrent.count(False)
+            v.notes.append(f"Hybrid model: the KV estimate counts the {attn} attention layer{'s' if attn != 1 else ''}"
+                           f" only; the other {sum(recurrent)} are recurrent and keep a fixed-size state per "
+                           "sequence, not a per-token KV cache.")
+    if shared > 256 * MiB and not under_vram_pressure(vram_free, vram_total):
+        v.notes.append(f"{gb(shared)} is in shared GPU memory (system RAM) while {gb(vram_free)} of VRAM is free on "
+                       "this GPU. This may be pinned or host-visible buffers, or VRAM fallback (for example an "
+                       "allocation that did not fit in free VRAM); counters cannot tell them apart.")
+    elif shared > 256 * MiB and vram_free is not None:
+        v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe) with {gb(vram_free)} of "
+                       "VRAM free on this GPU. Counters cannot tell pinned or host-visible buffers apart from "
+                       "VRAM fallback; under VRAM pressure, fallback can slow inference.")
+    elif shared > 256 * MiB:
         v.notes.append(f"! {gb(shared)} is in SHARED GPU memory (system RAM over PCIe). "
-                       "May include pinned host buffers; under VRAM pressure, fallback can slow inference.")
+                       "Counters cannot tell pinned or host-visible buffers apart from VRAM fallback; "
+                       "under VRAM pressure, fallback can slow inference.")
     if total is not None and total < 64 * MiB and v.models:
         v.notes.append("Model is mapped but almost nothing is in VRAM: CPU inference, or another GPU.")
     for front in (s for s in (server, host) if s and s.kind == "ollama"):

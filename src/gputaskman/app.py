@@ -203,7 +203,8 @@ process ("Local Usage" when available). The adapter counter is the total, not th
 
 **Shared** = GPU-accessible system RAM. This can include pinned host buffers or intentional
 allocations, not just overflow. Large usage under VRAM pressure can indicate fallback;
-the counter alone does not prove it.
+the counter alone does not prove it. An LLM's Shared turns red only when its GPU has less
+than 10% of its VRAM free, or free VRAM is unknown.
 
 **PAGED** on Windows is max(Total Committed - Local Usage - Non Local Usage, 0), an estimate of
 non-resident committed memory, not a measured eviction count or proof of pagefile activity.
@@ -835,6 +836,7 @@ class GpuTaskManager(App):
     def on_resize(self) -> None:
         if self.is_mounted and self.snap is not None:
             self.call_after_refresh(self.render_dashboard)
+            self.call_after_refresh(self.render_inspector)  # its bar is sized to the window too
 
     def visible_rows(self, s: Snapshot) -> list[ProcRow]:
         rows = s.procs
@@ -891,6 +893,7 @@ class GpuTaskManager(App):
             split = engines and s.backend != "metal"  # Metal reports one GPU time, no per-engine split
             shared = Text(gb(r.gpu.shared) if has_shared_counters(s, r) and r.gpu.shared >= 1 << 20 else "", justify="right",
                          style="bold red" if r.gpu.shared >= 256 << 20 and r.kind in ("LLM", "AI", "AI+video") and s.shared_is_spill
+                         and s.vram_pressure
                          else "yellow")
             paged = Text(gb(r.gpu.paged_out) if wddm and r.gpu.paged_out >= 1 << 20 else "", justify="right", style="grey62")
             if ((wddm or (s.backend == "drm" and not r.host)) and "shared" not in r.gpu.available
@@ -972,7 +975,8 @@ class GpuTaskManager(App):
         else:
             hdr = Text.assemble(("VRAM ", "bold"), (vram_label(r.gpu), "bold"), "   shared(RAM) ",
                                 (gb(r.gpu.shared) if has_shared_counters(s, r) else "n/a",
-                                 "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill else ""),
+                                 "bold red" if r.gpu.shared > 256 << 20 and s.shared_is_spill and s.vram_pressure
+                                 else ""),
                                 paged_text[0], paged_text[1],
                                 "   engines ", engines if has_engine_counters(s, r) else "n/a")
         if r.detail.runtimes:
@@ -1046,14 +1050,15 @@ class GpuTaskManager(App):
                 out.append(Text("\n".join(log_buffer_text(record, r.detail.create_time) for record in v.log)))
             if v.models:
                 mt = Table(box=None, padding=(0, 1), show_edge=False, header_style="bold grey70")
-                for col in ("", "model", "arch", "params", "quant", "layers", "train ctx", "on GPU (est)", "evidence", "file"):
+                weight_col = "all GPUs (est)" if v.spread else "on GPU (est)"
+                for col in ("", "model", "arch", "params", "quant", "layers", "train ctx", weight_col, "evidence", "file"):
                     mt.add_column(col)
                 for i, g in enumerate(v.models):
                     f = v.files[i] if i < len(v.files) else None
                     mt.add_row(Text(v.kind_label(i), style="magenta"), v.label(i), g.arch, g.params_label, g.quant,
                                str(g.n_layers or ""), f"{g.ctx_train:,}" if g.ctx_train else "",
                                gb(g.gpu_weight_bytes()), Text(f.evidence if f else "", style="green"),
-                               Text(os.path.basename(g.path), style="grey50", overflow="ellipsis"))
+                               Text(v.file_label(i), style="grey50", overflow="ellipsis"))
                 out.append(mt)
             for f in v.other_files:
                 kind = f", {f.kind_label}" if f.kind_label else ""

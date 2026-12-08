@@ -30,8 +30,9 @@ from gputaskman.app import GpuTaskManager, explain, kind_label, spark, stacked_b
 from gputaskman.cli import main
 from gputaskman.collector import (Collector, ProcRow, Snapshot, _is_live, _llm_wanted, select_adapter,
                                 select_nv_device)
+from gputaskman.drm import DrmCard
 from gputaskman.dxgi import Adapter
-from gputaskman.gguf import GgufInfo, read_gguf
+from gputaskman.gguf import GgufInfo, merge_split, read_gguf
 from gputaskman.handy import HandyEvidence, inspect_handy, _log_cache, _settings_cache
 from gputaskman.host import HostSample
 from gputaskman.llm import (LlmView, ServerInfo, ServerProber, _get, api_key, build_view, gb, is_gpu_device,
@@ -47,6 +48,7 @@ from gputaskman.report import to_dict, to_text
 from gputaskman.stores import ollama_names, store_name
 from gputaskman.tcc import TccAdapter
 from tools.capture_screenshots import for_publication
+from test_gguf import LLM_META, gguf_model, split_meta
 
 
 def native(path: str) -> str:
@@ -1719,6 +1721,185 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.gpu_weight_bytes(0), 0)
         self.assertEqual(model.kv_bytes_per_token(), 64)
 
+    def test_kv_estimate_leaves_out_the_recurrent_layers_of_a_hybrid_model(self):
+        # llama.cpp keeps a per-token KV cache in attention layers only; a recurrent (linear-attention or
+        # state-space) layer keeps a fixed-size state per sequence instead.
+        def kv(**meta):
+            return gguf("hybrid", block_count=4, **{"attention.head_count": 4, "attention.head_count_kv": 2,
+                                                    "embedding_length": 16}, **meta).kv_bytes_per_token()
+        self.assertEqual(kv(), 128)  # 32 bytes a layer at f16
+        self.assertEqual(kv(**{"attention.recurrent_layers": [True, True, True, False]}), 32)
+        self.assertEqual(kv(**{"attention.recurrent_layers": [1, 0, 1, 0]}), 64)  # uint32 and int32 arrays load too
+        self.assertEqual(kv(full_attention_interval=2), 64)  # the 2nd and 4th layers attend
+        self.assertEqual(kv(full_attention_interval=4, **{"attention.recurrent_layers": [False] * 4}), 128)
+        # llama.cpp repeats a scalar across every layer and then ignores full_attention_interval
+        self.assertEqual(kv(full_attention_interval=2, **{"attention.recurrent_layers": 0}), 128)
+        self.assertEqual(kv(**{"attention.recurrent_layers": 1}), 0)
+        for unusable in ({"full_attention_interval": 0}, {"full_attention_interval": True},
+                         {"attention.recurrent_layers": [True, False]},  # llama.cpp refuses a wrong length
+                         {"attention.recurrent_layers": [0.5] * 4}, {"attention.recurrent_layers": -1},
+                         {"attention.recurrent_layers": True}):  # a scalar loads only as uint32
+            with self.subTest(meta=unusable):
+                self.assertEqual(kv(**unusable), 128)  # every layer counts, as without the keys
+
+    def test_hybrid_model_kv_estimate_counts_its_attention_layers_only(self):
+        model = gguf("qwen4exp", block_count=4, context_length=4096, full_attention_interval=4,
+                     **{"attention.head_count": 4, "attention.head_count_kv": 2, "embedding_length": 16})
+        d = ProcDetail(7, "llama-server.exe", cmdline=["llama-server.exe", "-c", "1024"],
+                       models=[MappedModel("m.gguf", 1000, None, True, ["mapped"])])
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            v = build_view(d, GiB, 0, None)
+        self.assertEqual(v.kv_per_token, 32)
+        self.assertEqual(next(s.bytes for s in v.segments if s.kind == "kv"), 32 * 1024)
+        self.assertIn("Hybrid model: the KV estimate counts the 1 attention layer only; the other 3 are recurrent "
+                      "and keep a fixed-size state per sequence, not a per-token KV cache.", v.notes)
+
+    def test_external_per_layer_embedding_table_is_listed_as_a_side_file(self):
+        main = gguf("qwen4exp", block_count=2, context_length=4096, **{"general.name": "Qwen4"})
+        ple = GgufInfo(path="ple.gguf", file_size=8192, version=3, tensor_bytes=8192, ple_bytes=8192)
+        row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=GiB), ProcDetail(1, "llama-server.exe"),
+                      LlmView(models=[main, ple]))
+        self.assertEqual(row.inside, "Qwen4 0 ?, +per-layer embeddings")
+
+    def write_qwen4_split(self, directory: str) -> tuple[str, str]:
+        first, second = (os.path.join(directory, f"Qwen4-UD-Q4_K_XL-{i:05d}-of-00002.gguf") for i in (1, 2))
+        Path(first).write_bytes(gguf_model({**LLM_META, "general.name": "Qwen4", **split_meta(0, 2, 4)}, [
+            ("blk.0.attn_q.weight", 1024), ("blk.1.attn_q.weight", 1024), ("output.weight", 256)]))
+        Path(second).write_bytes(gguf_model(split_meta(1, 2, 4), [("per_layer_token_embd.weight", 8192)]))
+        return first, second
+
+    def test_split_model_parts_are_one_model_in_the_breakdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe", models=[
+                MappedModel(first, os.path.getsize(first), None, True, ["mapped", "cmdline"]),
+                MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertEqual([g.path for g in v.models], [first])
+        self.assertEqual(v.files[0].sources, ["mapped", "cmdline"])
+        self.assertEqual(v.segments[0].label, "weights")
+        self.assertEqual(v.segments[0].bytes, 1024 + 1024 + 256)  # the per-layer table stays on the CPU
+        self.assertFalse([n for n in v.notes if "Weights need" in n])
+        row = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=4096), d, v)
+        self.assertEqual(row.inside, "Qwen4 10496 ?")
+
+    def test_later_split_part_alone_names_the_whole_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertEqual([(g.path, g.name) for g in v.models], [(first, "Qwen4")])
+
+    def test_missing_split_part_is_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            os.remove(second)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(first, os.path.getsize(first), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertIn("Split GGUF: 1 of 2 part files found", " ".join(v.notes))
+
+    def test_unreadable_part_one_is_noted_without_borrowing_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            Path(first).write_bytes(b"corrupt")
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        notes = " ".join(v.notes)
+        self.assertIn(f"{os.path.basename(first)} could not be read", notes)
+        self.assertIn("part 1 was not read, so model metadata", notes)
+        self.assertIn("KV-cache estimate", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers, v.kv_per_token), ("?", 0, None))
+
+    def test_missing_part_one_and_unreadable_later_part_are_both_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parts = [os.path.join(directory, f"m-{i:05d}-of-00003.gguf") for i in (1, 2, 3)]
+            Path(parts[1]).write_bytes(gguf_model({**LLM_META, **split_meta(1, 3, 2)}, [
+                ("blk.16.attn_q.weight", 4096), ("token_embd.weight", 2048)]))
+            Path(parts[2]).write_bytes(b"corrupt")
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(parts[1], os.path.getsize(parts[1]), None, True, ["mapped"])])
+            v = build_view(d, 8192, 0, None)
+        notes = " ".join(v.notes)
+        self.assertIn("Split GGUF: 1 of 3 part files found", notes)
+        self.assertIn(f"{os.path.basename(parts[2])} could not be read", notes)
+        self.assertIn("part 1 was not read, so model metadata", notes)
+        self.assertEqual((v.models[0].arch, v.models[0].n_layers, v.models[0].gpu_weight_bytes()), ("?", 0, 4096))
+        self.assertIsNone(v.kv_per_token)
+
+    def test_file_that_is_not_a_part_of_the_split_is_noted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            Path(second).write_bytes(gguf_model({}, [("blk.0.attn_k.weight", 4096)]))  # no split keys
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(first, os.path.getsize(first), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        self.assertIn(f"Split GGUF: 1 of 2 part files found next to {os.path.basename(first)}; "
+                      f"{os.path.basename(second)} is left out because its split.no or split.count does not match",
+                      " ".join(v.notes))
+
+    def test_split_model_is_merged_once_however_many_parts_are_mapped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [os.path.join(directory, f"Big-{i + 1:05d}-of-00004.gguf") for i in range(4)]
+            for i, path in enumerate(paths):
+                meta = {**LLM_META, **split_meta(0, 4, 4)} if i == 0 else split_meta(i, 4, 4)
+                Path(path).write_bytes(gguf_model(meta, [(f"blk.{i % 2}.ffn_up.weight", 1024)]))
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(path, 1024, None, True, ["mapped"]) for path in reversed(paths)])
+            with patch("gputaskman.llm.merge_split", wraps=merge_split) as merge:
+                v = build_view(d, 8192, 0, None)
+        self.assertEqual((merge.call_count, len(v.models)), (1, 1))
+        self.assertEqual(v.source_files, [paths])  # in part order, whichever part the process was seen using first
+
+    def test_part_seen_in_the_process_is_the_file_shown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = self.write_qwen4_split(directory)
+            d = ProcDetail(1, "llama-server.exe",
+                           models=[MappedModel(second, os.path.getsize(second), None, True, ["mapped"])])
+            v = build_view(d, 4096, 0, None)
+        s = snapshot()
+        s.procs[0] = ProcRow(1, "llama-server.exe", "LLM", ProcGpu(dedicated=4096), d, v)
+        model = to_dict(s)["processes"][0]["llm"]["models"][0]
+        self.assertEqual((model["path"], model["source_files"], model["sources"]), (first, [second], ["mapped"]))
+        self.assertIn(f"{os.path.basename(second)}  evidence: in use (mapped)", to_text(s))
+        both = LlmView(models=v.models, files=v.files, source_files=[[first, second]])
+        self.assertEqual(both.file_label(0), f"{os.path.basename(first)} +1 part")
+
+    def test_lmstudio_confirms_a_split_model_as_one_model(self):
+        lms = ServerInfo("lmstudio", "http://127.0.0.1:1234", models=[{"name": "qwen4", "ctx": 32768}])
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (os.path.join(directory, f"Big-{i:05d}-of-00002.gguf") for i in (1, 2))
+            Path(first).write_bytes(gguf_model({**LLM_META, **split_meta(0, 2, 2)}, [("blk.0.attn_q.weight", 1024)]))
+            Path(second).write_bytes(gguf_model(split_meta(1, 2, 2), [("blk.1.attn_q.weight", 1024)]))
+            shards = [MappedModel(first, 1, None, True, ["mapped"], kind="LLM"),
+                      MappedModel(second, 1, None, True, ["mapped"], kind="model")]
+            v = build_view(ProcDetail(1, "lms", models=shards), 4096, 0, lms)
+            self.assertEqual((len(v.models), v.files[0].sources, v.n_ctx), (1, ["mapped", "api"], 32768))
+
+            _q1, q2 = self.write_qwen4_split(directory)
+            ple = MappedModel(q2, 1, None, True, ["mapped"], kind="per-layer embeddings")
+            v = build_view(ProcDetail(1, "lms", models=[ple]), 4096, 0, lms)
+            self.assertEqual((len(v.models), v.files[0].sources, v.n_ctx), (1, ["mapped", "api"], 32768))
+
+            solo = os.path.join(directory, "solo.gguf")
+            Path(solo).write_bytes(gguf_model(LLM_META, [("blk.0.attn_q.weight", 1024)]))
+            two = [MappedModel(solo, 1, None, True, ["mapped"], kind="LLM"), ple]
+            v = build_view(ProcDetail(1, "lms", models=two), 4096, 0, lms)
+            self.assertEqual(len(v.models), 2)  # one listed model, two loaded: no one-to-one match
+            self.assertFalse([f for f in v.files if "api" in f.sources])
+
+    def test_unreadable_split_metadata_is_a_note_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "bad-00001-of-00002.gguf")
+            Path(path).write_bytes(gguf_model({**LLM_META, "split.count": "two"}, [("blk.0.attn_q.weight", 1024)]))
+            v = build_view(ProcDetail(1, "llama-server.exe",
+                                      models=[MappedModel(path, 1024, None, True, ["mapped"])]), 4096, 0, None)
+        self.assertEqual(v.models, [])
+        self.assertIn("bad-00001-of-00002.gguf: the GGUF header could not be read (invalid split.count",
+                      " ".join(v.notes))
+
     def test_truncated_model_reports_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "truncated.gguf"
@@ -1775,6 +1956,297 @@ def gguf(arch: str, **meta) -> GgufInfo:
 
 
 LAYA = dict(block_count=30, context_length=8192, **{"decision.type": "laya", "attention.causal": False})
+
+
+def two_gpu_llama_collector() -> Collector:
+    """A llama-server split across two 32 GB Radeons (--tensor-split), beside an iGPU and a guessed owner."""
+    shown = Adapter(1, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    second = Adapter(2, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    igpu = Adapter(3, "Intel UHD Graphics 770", 0x8086, 128 * MiB, 16 * GiB, False)
+    guessed = Adapter(4, "AMD Radeon AI PRO R9700", 0x1002, 32 * GiB, 0, False)
+    c = Collector.__new__(Collector)
+    c.adapter, c.adapters = shown, [shown, second, igpu, guessed]
+    c.gpu_index, c.scan_budget, c.host, c.host_status = 0, None, None, ""
+    c.nvml = Mock(ok=False)
+    c.adl, c.amdsmi = Mock(**{"sample.return_value": None}), Mock(**{"sample.return_value": None})
+    c.counters = Mock(host_procs={})
+    c.counters.sample.return_value = ({
+        1: {7: ProcGpu(dedicated=25 * GiB, shared=2 * GiB, committed=27 * GiB)},
+        2: {7: ProcGpu(dedicated=26 * GiB, shared=2 * GiB, committed=28 * GiB)},
+        3: {7: ProcGpu(dedicated=GiB, committed=GiB)},  # an iGPU's "dedicated" is system RAM
+        4: {7: ProcGpu(attributed=False, inferred=5 * GiB, inferred_by="order")},  # a guess, not measured
+    }, {1: AdapterGpu(dedicated=25 * GiB, shared=2 * GiB)})
+    c.inspector, c.prober = Mock(), Mock()
+    c.inspector.exclusive_ports.return_value = []  # PID 7 can be a real process with parents on Linux
+    c.inspector.get.return_value = ProcDetail(
+        7, "llama-server.exe", runtimes=["ggml"],
+        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"], kind="LLM")])
+    c.prober.get.return_value = None
+    c.prober.locked_port.return_value = None
+    return c
+
+
+class MultiGpuWeightTests(unittest.TestCase):
+    """llama.cpp --tensor-split puts layers on several GPUs; one process then holds VRAM on each of them."""
+
+    def view(self, vram: int, other: int, others: int, cmdline: list[str] | None = None, unread: int = 0,
+             unknown: int = 0, **meta) -> LlmView:
+        model = gguf("qwen3", block_count=2, context_length=4096, **meta)
+        model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}  # 30 GiB of weights, more than one GPU holds
+        d = ProcDetail(7, "llama-server.exe", cmdline=cmdline or [],
+                       models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+        with patch("gputaskman.llm.read_gguf", return_value=model):
+            return build_view(d, vram, 0, None, other_gpu_vram=other, other_gpus=others, unread_gpus=unread,
+                              unknown_gpus=unknown)
+
+    def test_weights_split_across_gpus_are_compared_with_vram_on_all_of_them(self):
+        v = self.view(25 * GiB, 26 * GiB, 1)
+        self.assertFalse([n for n in v.notes if "Weights need" in n])
+        self.assertIn("also holds 26.00 GB of VRAM on 1 other GPU", " ".join(v.notes))
+
+    def test_this_gpu_shows_an_estimated_share_of_the_split_weights(self):
+        v = self.view(25 * GiB, 26 * GiB, 1)
+        weights, rest = v.segments
+        self.assertEqual(weights.label, "weights, this GPU's share (est.)")
+        self.assertEqual(weights.bytes, 30 * GiB * 25 // 51)  # in proportion to its 25 of 51 GiB
+        self.assertEqual((rest.kind, rest.bytes), ("unknown", 25 * GiB - weights.bytes))
+        self.assertIn("this GPU's share in proportion to the process's VRAM on each GPU", " ".join(v.notes))
+
+    def test_kv_cache_is_shared_out_like_the_weights(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, ["llama-server.exe", "-c", "262144"],
+                      **{"attention.head_count": 8, "attention.head_count_kv": 8,
+                         "attention.key_length": 128, "attention.value_length": 128})  # 8 KiB a token: 2 GiB
+        weights, kv, rest = v.segments
+        self.assertEqual(kv.label, "KV cache (262,144 ctx, f16) est., this GPU's share")
+        self.assertEqual(kv.bytes, 2 * GiB * 25 // 51)
+        self.assertEqual((rest.kind, rest.bytes), ("runtime", 25 * GiB - weights.bytes - kv.bytes))
+
+    def test_weights_beyond_every_gpu_are_still_flagged(self):
+        v = self.view(10 * GiB, 10 * GiB, 1)
+        self.assertIn("Weights need ~30.00 GB but the process holds 20.00 GB of VRAM on 2 GPUs",
+                      " ".join(v.notes))
+        self.assertEqual(v.segments[0].bytes, 10 * GiB)  # a share never exceeds what this GPU holds
+
+    def test_one_gpu_keeps_the_old_check(self):
+        v = self.view(10 * GiB, 0, 0)
+        self.assertIn("Weights need ~30.00 GB but the process holds 10.00 GB of VRAM: ", " ".join(v.notes))
+        self.assertNotIn("also holds", " ".join(v.notes))
+
+    def test_collector_passes_measured_vram_of_the_same_pid_on_other_gpus(self):
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            two_gpu_llama_collector().sample()
+        self.assertEqual(view.call_args.args[1], 25 * GiB)
+        self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]),
+                         (26 * GiB, 1))
+        self.assertEqual(view.call_args.kwargs["unknown_gpus"], 1)  # the guessed owner: unknown, not zero
+
+    def test_integrated_gpu_is_left_out_on_both_sides(self):
+        # An iGPU's memory is system RAM: it is neither a peer of a discrete GPU nor split with them.
+        c = two_gpu_llama_collector()
+        c.adapter = c.adapters[2]  # the Intel UHD 770
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            c.sample()
+        self.assertEqual((view.call_args.kwargs["other_gpu_vram"], view.call_args.kwargs["other_gpus"]), (0, 0))
+
+    def test_linux_integrated_peer_is_known_by_its_drm_card(self):
+        # On Linux an Intel iGPU's adapter has no shared-memory size, so the Windows heuristic can't see it.
+        c = two_gpu_llama_collector()
+        linux_igpu = Adapter(5, "Intel UHD Graphics", 0x8086, 0, 0, False)
+        self.assertFalse(linux_igpu.integrated_gpu)
+        c.adapters.append(linux_igpu)
+        c._note_drm_cards([DrmCard(key=5, pdev="0000:00:02.0", sysfs="/x/card1/device", driver="i915",
+                                   vendor_id=0x8086, device_id=0xA782, name="Intel UHD Graphics", vram_total=0,
+                                   integrated=True, intel=True)], read=True)
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: ProcGpu(dedicated=26 * GiB)},
+                    4: {}, 5: {7: ProcGpu(dedicated=GiB)}}
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (26 * GiB, 1, 0, 0))
+
+    def test_gpus_whose_processes_are_not_read_are_counted_as_unread(self):
+        # Native Linux reads AMD and Intel processes (DRM fdinfo) only when one of those GPUs is shown.
+        c = two_gpu_llama_collector()
+        amd = DrmCard(key=2, pdev="0000:43:00.0", sysfs="/x/card2/device", driver="amdgpu", vendor_id=0x1002,
+                      device_id=0x7551, name="AMD Radeon AI PRO R9700", vram_total=32 * GiB, integrated=False)
+        c._note_drm_cards([amd], read=False)
+        per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 4: {}}
+        self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 1, 0))
+
+    def test_unsampled_discrete_peers_are_counted_as_unread(self):
+        # WDDM with a TCC/MCDM peer, TCC selected, failed/empty PDH, missing/fallback Local Usage,
+        # or a peer absent from per_luid without a measured <1 MiB WDDM adapter total: unread, not empty.
+        c = two_gpu_llama_collector()
+        wddm_a, wddm_b, igpu = c.adapters[0], c.adapters[1], c.adapters[2]
+        tcc_peer = TccAdapter(10, "NVIDIA P102-100", 0x10DE, 10 * GiB, 0, False, (0x04, 0, 0), driver_model="TCC")
+        mcdm_peer = TccAdapter(11, "NVIDIA Compute", 0x10DE, 16 * GiB, 0, False, (0x05, 0, 0), driver_model="MCDM")
+
+        # Failed / empty PDH collect.
+        c.adapters = [wddm_a, wddm_b, igpu]
+        c.adapter = wddm_a
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({}, 1, 7, adapters={}), (0, 0, 1, 0))
+            # Adapter missing from per_luid with unknown or non-zero adapter dedicated total is unread.
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB)}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(), 2: AdapterGpu()}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=12 * GiB)}), (0, 0, 1, 0))
+            # Transient PDH Local Usage failure (only engine counters present while adapter shows VRAM used).
+            engine_only = ProcGpu(available={"engine"})
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {8: engine_only}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=12 * GiB)}), (0, 0, 1, 0))
+            # Only a measured <1 MiB adapter dedicated total proves an omitted WDDM peer is empty.
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=0.0)}), (0, 0, 0, 0))
+
+        # Non-WDDM backend does not assume an adapter omitted from per_luid is empty.
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+
+        # WDDM with TCC/MCDM peers: PDH never covers TCC/MCDM.
+        c.adapters = [wddm_a, tcc_peer, mcdm_peer, igpu]
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}}, 1, 7,
+                                               adapters={1: AdapterGpu(dedicated=25 * GiB),
+                                                         10: AdapterGpu(dedicated=0.0)}), (0, 0, 2, 0))
+
+        # TCC as the selected GPU: TccCounters reads only its own adapter, so every discrete peer is unread.
+        c.adapters = [wddm_a, tcc_peer, mcdm_peer, igpu]
+        c.adapter = tcc_peer
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({10: {7: ProcGpu(dedicated=8 * GiB)}}, 10, 7,
+                                               adapters={10: AdapterGpu(dedicated=8 * GiB)}), (0, 0, 2, 0))
+
+        # Missing or fallback Local Usage counter on WDDM never treats peer as empty or budgets fallback bytes.
+        c.adapters = [wddm_a, wddm_b, igpu]
+        c.adapter = wddm_a
+        c.counters = SimpleNamespace(dedicated_counter_missing=True, fallback_counters=set())
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {}}, 1, 7,
+                                               adapters={2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+        c.counters = SimpleNamespace(dedicated_counter_missing=False, fallback_counters={"dedicated"})
+        fallback_peer = ProcGpu(available=set(), wddm_dedicated_usage=18 * GiB)
+        with patch("gputaskman.collector.BACKEND", "wddm"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7,
+                                               adapters={2: AdapterGpu(dedicated=0.0)}), (0, 0, 1, 0))
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: fallback_peer}}, 1, 7), (0, 0, 0, 1))
+
+        # NVML process_status failure is unread; unresolved container host_procs on a peer is unknown.
+        c.counters = SimpleNamespace(process_status={2: "NVML compute process list failed"}, host_procs={})
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7), (0, 0, 1, 0))
+        c.counters = SimpleNamespace(process_status={}, host_procs={2: {99: ProcGpu(dedicated=10 * GiB)}})
+        with patch("gputaskman.collector.BACKEND", "nvml"):
+            self.assertEqual(c._other_gpu_vram({1: {}, 2: {}}, 1, 7), (0, 0, 0, 1))
+
+    def test_a_listed_peer_whose_vram_is_not_measured_is_unknown_not_absent(self):
+        # NVML can hide a process's memory, and DRM can't prove a client's buffers private: the process is
+        # listed on that GPU, so it may hold VRAM there. A measured 0 and an unlisted PID hold none.
+        c = two_gpu_llama_collector()
+        hidden = ProcGpu(attributed=False)
+        hidden.available.discard("dedicated")
+        for peer in (ProcGpu(attributed=False), hidden, ProcGpu(attributed=False, inferred=5 * GiB,
+                                                                   inferred_by="consistent")):
+            with self.subTest(peer=peer):
+                per_luid = {1: {7: ProcGpu(dedicated=25 * GiB)}, 2: {7: peer}, 4: {}}
+                self.assertEqual(c._other_gpu_vram(per_luid, 1, 7), (0, 0, 0, 1))
+        no_dedicated = ProcGpu(dedicated=26 * GiB)
+        no_dedicated.available.discard("dedicated")
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: no_dedicated}, 4: {}}, 1, 7), (0, 0, 0, 1))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {7: ProcGpu()}, 4: {}}, 1, 7), (0, 0, 0, 0))
+        self.assertEqual(c._other_gpu_vram({1: {}, 2: {8: ProcGpu(attributed=False)}, 4: {}}, 1, 7), (0, 0, 0, 0))
+
+    def test_unread_gpus_are_named_when_this_gpu_gets_a_share(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, unread=1)
+        self.assertIn("is not read while this GPU is shown, so it is unknown, not zero, and the weights check and "
+                      "this GPU's share leave it out.", " ".join(v.notes))
+
+    def test_unread_gpus_are_named_when_weights_do_not_fit(self):
+        v = self.view(10 * GiB, 0, 0, unread=1)
+        self.assertIn("This process's VRAM on 1 other GPU is not read while this GPU is shown",
+                      " ".join(v.notes))
+        self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unread=1).notes if "not read" in n])
+
+    def test_unknown_gpus_are_named_when_this_gpu_gets_a_share(self):
+        v = self.view(25 * GiB, 26 * GiB, 1, unknown=1)
+        self.assertIn("This process's VRAM on 1 other GPU is not measured (the driver hides it, or its owner is not "
+                      "proven), so it is unknown, not zero, and the weights check and this GPU's share leave it "
+                      "out.", v.notes)
+
+    def test_unknown_gpus_are_named_when_weights_do_not_fit(self):
+        v = self.view(10 * GiB, 0, 0, unknown=2)
+        self.assertIn("This process's VRAM on 2 other GPUs is not measured (the driver hides it, or its owner is "
+                      "not proven), so it is unknown, not zero, and the weights check leaves it out.", v.notes)
+        self.assertFalse([n for n in self.view(40 * GiB, 0, 0, unknown=1).notes if "not measured" in n])
+
+
+class SharedMemoryPressureTests(unittest.TestCase):
+    """Shared (system RAM) GPU memory is often pinned or host-visible buffers; only a nearly full GPU makes it
+    look like overflow."""
+
+    def shared_notes(self, shared: float = 2.54 * GiB, **device) -> list[str]:
+        v = build_view(ProcDetail(7, "llama-server.exe"), 25 * GiB, shared, None, **device)
+        return [n for n in v.notes if "shared gpu memory" in n.lower()]
+
+    def test_shared_memory_with_plenty_of_free_vram_is_a_plain_note(self):
+        (note,) = self.shared_notes(vram_free=6.8 * GiB, vram_total=32 * GiB)
+        self.assertFalse(note.startswith("!"))
+        self.assertIn("2.54 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+        self.assertNotIn("unlikely", note.lower())
+        self.assertIn("pinned or host-visible buffers", note)
+        self.assertIn("counters cannot tell them apart", note)
+
+    def test_significant_shared_memory_with_more_than_ten_percent_free_explains_ambiguity(self):
+        # >10% free VRAM does not rule out overflow (for example a 12 GB allocation cannot fit in 6.8 GB free).
+        (note,) = self.shared_notes(shared=12 * GiB, vram_free=6.8 * GiB, vram_total=32 * GiB)
+        self.assertFalse(note.startswith("!"))
+        self.assertIn("12.00 GB is in shared GPU memory (system RAM) while 6.80 GB of VRAM is free", note)
+        self.assertNotIn("unlikely", note.lower())
+        self.assertIn("pinned or host-visible buffers", note)
+        self.assertIn("VRAM fallback", note)
+        self.assertIn("counters cannot tell them apart", note)
+
+    def test_shared_memory_on_a_nearly_full_gpu_is_a_warning(self):
+        (note,) = self.shared_notes(vram_free=GiB, vram_total=32 * GiB)
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe) with "
+                                        "1.00 GB of VRAM free"), note)
+        self.assertNotIn("full VRAM", note)
+        self.assertIn("pinned or host-visible buffers", note)
+
+    def test_unknown_free_vram_keeps_the_warning(self):
+        (note,) = self.shared_notes()
+        self.assertTrue(note.startswith("! 2.54 GB is in SHARED GPU memory (system RAM over PCIe). "), note)
+        self.assertIn("pinned or host-visible buffers", note)
+
+    def test_small_shared_memory_needs_no_note(self):
+        self.assertEqual(self.shared_notes(100 * MiB, vram_free=GiB, vram_total=32 * GiB), [])
+
+    def test_snapshot_pressure_follows_free_vram(self):
+        s = snapshot()  # 16 GiB card
+        for used, free, pressure in ((10 * GiB, 6 * GiB, False), (15 * GiB, GiB, True), (None, None, True)):
+            with self.subTest(used=used):
+                s.vram_used = used
+                self.assertEqual((s.vram_free, s.vram_pressure), (free, pressure))
+
+    def test_snapshot_free_vram_uses_nvml_free_where_nvml_reports_memory(self):
+        s = snapshot()
+        s.backend = "nvml"
+        self.assertIsNone(s.vram_free)  # NVML's used can include reserved memory: never derive free from it
+        s.nv = SimpleNamespace(source="NVML", mem_free=5 * GiB)
+        self.assertEqual(s.vram_free, 5 * GiB)
+
+    def test_collector_passes_free_vram_of_the_shown_gpu(self):
+        with patch("gputaskman.collector.BACKEND", "wddm"), \
+                patch("gputaskman.collector.build_view", return_value=LlmView()) as view:
+            two_gpu_llama_collector().sample()
+        self.assertEqual((view.call_args.kwargs["vram_free"], view.call_args.kwargs["vram_total"]),
+                         (7 * GiB, 32 * GiB))
 
 
 class IdentityTests(unittest.TestCase):
@@ -2638,6 +3110,50 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                               "KV-cache pool 0.0%", text)
                 self.assertIn("not of GPU memory", text)
 
+    async def test_shared_memory_is_red_only_when_vram_is_nearly_full(self):
+        for used, red in ((10 * GiB, False), (15 * GiB, True)):  # 6 GiB or 1 GiB free of 16 GiB
+            with self.subTest(used=used), patch.object(GpuTaskManager, "poll"):
+                snap = snapshot()
+                snap.vram_used = used
+                app = GpuTaskManager()
+                app.selected_key = "10"
+                async with app.run_test(size=(180, 50)) as pilot:
+                    app.apply(snap)
+                    await pilot.pause()
+                    cell = app.query_one("#procs").get_cell("10", "Shared")
+                    header = app.query_one("#inspector", Static).content.renderables[0]
+                    self.assertEqual(cell.plain, "1.00 GB")
+                    self.assertEqual(cell.style == "bold red", red)
+                    self.assertEqual(any(span.style == "bold red" for span in header.spans), red)
+
+    async def test_inspector_model_table_labels_all_gpus_when_split(self):
+        model = gguf("qwen3", block_count=2, context_length=4096)
+        model.layer_bytes = {0: 15 * GiB, 1: 15 * GiB}
+        for other, expected in ((0, "on GPU (est)"), (26 * GiB, "all GPUs (est)")):
+            with self.subTest(other=other), patch.object(GpuTaskManager, "poll"), \
+                    patch("gputaskman.llm.read_gguf", return_value=model):
+                snap = snapshot()
+                row = snap.procs[0]
+                row.detail = ProcDetail(10, "llama-server.exe",
+                                        models=[MappedModel("m.gguf", 30 * GiB, None, True, ["mapped"])])
+                row.llm = build_view(row.detail, 25 * GiB, 0, None, other_gpu_vram=other,
+                                     other_gpus=1 if other else 0)
+                app = GpuTaskManager()
+                app.selected_key = "10"
+                async with app.run_test(size=(180, 50)) as pilot:
+                    app.apply(snap)
+                    await pilot.pause()
+                    renderables = app.query_one("#inspector", Static).content.renderables
+                    tables = [r for r in renderables if hasattr(r, "columns")]
+                    headers = [c.header for c in tables[0].columns]
+                    self.assertIn(expected, headers)
+                    text = "\n".join(str(r) for r in renderables if not hasattr(r, "columns"))
+                    if other:
+                        self.assertIn("this GPU's share (est.)", text)
+                        self.assertNotIn("on GPU (est)", headers)
+                    else:
+                        self.assertNotIn("all GPUs (est)", headers)
+
     async def test_inspector_displays_buffer_values_only_in_log_history(self):
         snap = snapshot()
         row = snap.procs[0]
@@ -3208,6 +3724,23 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
                                 note = app.query_one("#chart-note", Static)
                                 self.assertGreaterEqual(note.region.height, 2)
                 self.assertIn("0–200 W", str(app.query_one("#chart-note", Static).content))
+
+    async def test_inspector_bar_follows_a_resize_while_paused(self):
+        with patch.object(GpuTaskManager, "poll"):
+            app = GpuTaskManager()
+            app.selected_key = "10"
+            async with app.run_test(size=(180, 50)) as pilot:
+                app.apply(snapshot())
+                await pilot.pause()
+                await pilot.press("p")
+                for width, bar_width in ((80, 72), (180, 100), (60, 52)):
+                    with self.subTest(width=width):
+                        await pilot.resize_terminal(width, 50)
+                        await pilot.pause()
+                        bar = next(line for line in app.query_one("#inspector", Static).content.renderables
+                                   if getattr(line, "plain", "") and set(line.plain) <= {"█", "░"})
+                        self.assertEqual(len(bar.plain), bar_width)
+                        self.assertTrue(app.paused)
 
     async def test_all_charts_work_without_nvml_or_vram_capacity(self):
         with patch.object(GpuTaskManager, "poll"):

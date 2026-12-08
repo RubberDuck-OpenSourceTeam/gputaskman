@@ -794,11 +794,26 @@ selecting a row inspects its memory on that GPU. Single-GPU layouts are unchange
 Memory totals and histories stay separate per device; model files and runtime buffer logs
 can span devices and do not prove per-device model placement. Discovery's 150 ms scan budget
 is divided across GPUs, though each GPU has its own counter and telemetry queries.
+When one process holds measured VRAM on several discrete GPUs (llama.cpp `--tensor-split`), its
+model weights are compared with its VRAM on all of them. On each GPU, the inspector shows an
+estimated share of the weights and KV cache, in proportion to the process's VRAM on that GPU: not a
+measured placement. An integrated GPU takes no part on either side: its memory is system RAM.
+When another discrete GPU's processes are not read by the shown collector (for example AMD or Intel
+DRM cards while an NVIDIA GPU is shown on native Linux, or a TCC GPU beside a WDDM GPU on Windows),
+a note says the process's VRAM on them is unknown whenever the check or the share depends on it. The
+same goes for another GPU where the process is listed but its VRAM is not measured (the driver hides
+it, or its owner is inferred): unknown, not zero, and left out.
 Live check on a mixed-vendor Linux laptop (RTX 4050 Laptop GPU through NVML, AMD Phoenix iGPU
 through DRM; CachyOS, kernel 7.3.3): both GPUs got their own header and charts, and the compositor
 had a separate row on each GPU (measured on the NVIDIA one, `n/a` on the iGPU, where it opened
-`/dev/dri/card*` and root-owned holders can't be ruled out without root). Systems with two
-discrete GPUs, and multi-GPU on Windows, are **not yet validated**.
+`/dev/dri/card*` and root-owned holders can't be ruled out without root).
+Live check on Windows, reported by a contributor and not repeated by the maintainer: Windows 11 with
+two Radeon AI PRO R9700 GPUs (driver 32.0.23033.1002) plus an Intel UHD 770, and one llama.cpp
+b12966 server split across both Radeons with `--tensor-split 50,50`. Each GPU got its own header,
+and the server had a row with measured VRAM on each Radeon (27.07 and 23.62 GB). Its 25.76 GB of
+weights were compared with the 50.69 GB it held on both, so no "Weights need" note appeared, and the
+inspector's estimated shares were 13.76 and 12.00 GB. Two discrete GPUs on Linux, and two NVIDIA
+GPUs on Windows, are **not yet validated**.
 On Windows, the live TUI checks DXGI adapter topology every five seconds in the existing
 sampling worker (or on the next sample with a longer interval). Removed adapters retain their
 session GPU number with unavailable readings; surviving adapters keep their collectors and
@@ -1129,6 +1144,12 @@ the runtime, and mapped files or command-line arguments identify candidate model
 and tensor offsets let it estimate weights and KV-cache costs; compatible runtime logs and local
 server APIs add allocated buffer sizes and live state. That can explain a llama.cpp process well,
 but a runtime DLL or filename alone does not prove which allocation contains which object.
+A model split into `-00001-of-0000N.gguf` parts is one model: metadata from the first part, tensors
+from every part, found by name as llama.cpp finds them. A file at a part's path whose `split.no` or
+`split.count` says it is another part, or no part, is left out and named in a note. The model is
+named by its first part; JSON `llm.models[].source_files` lists the part files the process was seen
+using, and `sources` combines their evidence. Input tables (`token_embd`,
+`per_layer_token_embd`) are not counted as GPU weights, because llama.cpp keeps them on the CPU.
 
 | Question | Evidence | Confidence / limitation |
 |---|---|---|
@@ -1347,7 +1368,7 @@ Identification is designed to stay cheap. Measured on one Windows machine:
 | Windows TCC/MCDM discovery (NVML init, device count, one driver-model read per GPU, shutdown) | First call in 15 fresh processes on the same machine, one WDDM GPU: median 37.6 ms, 27.8-43.8 ms. About 15 ms of that is the first `nvmlInit` (it loads `nvml.dll`), which NVML readings pay anyway; the added cost is one extra init-to-shutdown cycle, median 20.7 ms (13.3-30.3 ms). Later calls are cached (about 3 µs). A TCC GPU adds PCI, name and memory reads, which are unmeasured (no TCC hardware here) | Once per process on Windows, including `--list-gpus`; never repeated while running |
 | Memory-map scan (DLLs + mapped files) | 1-50 ms per process | New processes, a 64 MiB / 10% memory change, or every 2 min; at most 150 ms per refresh |
 | Model-path argument fallback | 0.14 ms median / 0.20 ms max for 256 non-model arguments; 5.51 / 6.58 ms for 16 local GGUF paths; 0.18 / 0.62 ms for 16 missing paths (30 warm reads, Windows 11 build 26340, x64, Python 3.13.17; synthetic files, no GPU workload). First 16-file call: 7.74 ms | Same cached scan cadence as memory maps; at most 256 tokens and 16 candidate paths, no directory walk or full GGUF headers. Counts bound work, not synchronous filesystem latency; other platforms and network filesystems unmeasured |
-| GGUF header, model-store manifests | ms, cached | Once per file / every 60 s |
+| GGUF header, model-store manifests | ms, cached. A split model's parts are joined once per refresh from cached headers, and the joined model is cached until a part changes: `build_view` takes 0.30-0.39 ms (median) with 2 parts and 2.4-2.8 ms with 16 parts, all mapped (synthetic files, three series of 200 runs; Windows 11, Python 3.13) | Once per file / every 60 s |
 | Local API probes | ms, local only | llama-server `/v1/models` only when its model path changes |
 | vLLM `/v1/models` | 1.32 ms median, 21.36 ms max in 30 loopback fixture GETs; cached lookup ~0.0004 ms (Windows 11 build 28000, ARM64; no vLLM runtime/GPU workload) | One GET, 0.5 s timeout and 4 MiB response cap; success cached 3 s, misses/401 cached 30 s. No redirects; actual Linux/vLLM latency unmeasured |
 | vLLM `/metrics` gauges and token counters | Whole probe (`/v1/models` + `/metrics` + both parses) 1.80 ms median, 1.92 ms max in 30 loopback runs; `/metrics` GET alone 0.48 ms median; on a constructed 49 KB, 511-line exposition (all counters, 16 histograms), the gauge parse is 0.41 ms and the token-counter parse 0.40 ms median (Fedora Linux 45, i7-10850H, Python 3.13.18; no vLLM runtime/GPU workload) | One extra keyless GET inside the same cached probe, only after `/v1/models` succeeds; same timeout, cap, no redirects. Token rates add no request. Real vLLM payload size and latency unmeasured |
@@ -1490,7 +1511,12 @@ measurement of the CUDA context.
 Without logs, estimates assume llama.cpp-style placement. Architecture, partial offload,
 KV quantization, sliding-window attention, and multiple models in one process can all change
 the result. Separate runner processes get separate rows; per-model KV accounting within
-one process is not yet supported.
+one process is not yet supported. In a hybrid model such as Qwen3-Next, Qwen3.5 or MiniMax-01,
+the layers that the header marks recurrent (`attention.recurrent_layers`, one flag a layer or one
+for every layer, or all but every `full_attention_interval`-th layer) keep a fixed-size state per
+sequence, not a per-token KV cache. llama.cpp leaves them out of its KV cache, and so does the
+estimate. A header with neither key is not given its architecture's default, and the indexer cache
+that some sparse-attention layers add is not counted.
 
 ### Spot checks against llama.cpp
 
