@@ -302,6 +302,25 @@ class CountersTests(unittest.TestCase):
         with patch.object(macos, "_ioreg", side_effect=[[amd, intel], []]):
             self.assertEqual(macos.enumerate_adapters(), [])
 
+    def test_an_accelerator_reached_by_two_registry_paths_is_listed_once(self):
+        # Issue #172: ioreg lists an Intel Mac's AMD accelerator twice under one registry ID.
+        amd = {"IORegistryEntryID": 22, "IOClass": "AMDRadeonX6000_AMDNavi14GraphicsAccelerator",
+               "PerformanceStatistics": {"inUseVidMemoryBytes": 300}}
+        intel = {"IORegistryEntryID": 11, "IOClass": "IntelAccelerator", "PerformanceStatistics": {}}
+        gpu = {"IOClass": "IOPCIDevice", "model": b"AMD Radeon Pro 5500M\0", "VRAM,totalMB": 4096,
+               "IORegistryEntryChildren": [amd]}
+        pci = [gpu, {"IOClass": "IOService", "IORegistryEntryChildren": [gpu]}]
+        with patch.object(macos, "_ioreg", side_effect=[[amd, dict(amd), intel], pci]):
+            found = macos.enumerate_adapters()
+        self.assertEqual([(a.luid, a.name, a.vendor_id, a.dedicated_vram) for a in found],
+                         [(22, "AMD Radeon Pro 5500M", macos.VENDOR_AMD, 4 * GiB),
+                          (11, "IntelAccelerator", macos.VENDOR_INTEL, 0)])
+        c, _ = self.counters({}, {})
+        c.select_adapter(found[0], multiple=True)
+        with patch.object(macos, "_read_pci_parents", return_value={}):
+            _, measured = self.sample(c, [amd, dict(amd), intel], [], now=1)
+        self.assertEqual(measured[22].dedicated, 300)
+
     def test_selected_unidentified_intel_gpu_does_not_fall_back_by_name(self):
         c, _ = self.counters({}, {})
         c.select_adapter(Adapter(1, "Intel Iris", macos.VENDOR_INTEL, 0, 0, False))
