@@ -116,12 +116,12 @@ def _pci_parents(entries: list | None) -> dict[int, dict]:
         if pci is not None and isinstance(entry.get("PerformanceStatistics"), dict):
             key = _number(entry.get("IORegistryEntryID"))
             if key is not None and key not in ambiguous:
-                if key in parents:
+                found = {k: pci[k] for k in ("model", "VRAM,totalMB", "vram,totalMB", "ATY,memsize") if k in pci}
+                if key in parents and parents[key] != found:  # the same object reached again is not a conflict
                     parents.pop(key)
                     ambiguous.add(key)
                 else:
-                    parents[key] = {k: pci[k] for k in ("model", "VRAM,totalMB", "vram,totalMB", "ATY,memsize")
-                                    if k in pci}
+                    parents[key] = found
         for child in entry.get("IORegistryEntryChildren") or []:
             visit(child, pci)
 
@@ -252,8 +252,25 @@ def enumerate_adapters() -> list[Adapter]:
             for key, dev in _devices(entries, parents).items() if has_id or dev.vendor_id == VENDOR_APPLE]
 
 
+def _accelerators(entries: list | None) -> list[dict]:
+    """ioreg prints an object once per path to it, so an accelerator with two registry parents appears
+    twice under one ID. A kernel registry ID names one object: the same ID with the same IOClass is that
+    object again; the same ID with a different IOClass stays ambiguous."""
+    out, seen = [], set()
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        key = _number(e.get("IORegistryEntryID"))
+        if key is not None:
+            if (key, e.get("IOClass")) in seen:
+                continue
+            seen.add((key, e.get("IOClass")))
+        out.append(e)
+    return out
+
+
 def _devices(entries: list | None, parents: dict[int, dict] | None = None) -> dict[int, DeviceStats]:
-    candidates = [e for e in entries or [] if isinstance(e, dict)]
+    candidates = _accelerators(entries)
     ids = [_number(e.get("IORegistryEntryID")) for e in candidates]
     devices = {}
     for entry, key in zip(candidates, ids):
@@ -455,7 +472,7 @@ class MacCounters:
         adapters: dict[int, AdapterGpu] = defaultdict(AdapterGpu)
         if self._pci_parents is None and _has_amd(accel):
             self._pci_parents = _read_pci_parents()
-        candidates = [e for e in accel or [] if isinstance(e, dict)]
+        candidates = _accelerators(accel)
         if len(candidates) > 1:
             self._multiple = True
         devices = _devices(accel, self._pci_parents)
