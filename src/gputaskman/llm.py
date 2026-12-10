@@ -83,7 +83,9 @@ def parse_flags(cmd: list[str]) -> dict:
 
 # ---------------------------------------------------------------- runtime log history
 
-_LLAMA_BUF = re.compile(r"(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB")
+# (?<!\S) lets a match start only at the beginning of a token. Without it, a long run of non-space characters made
+# (\S+) retry from every position and backtrack through the rest of the run, which is quadratic.
+_LLAMA_BUF = re.compile(r"(?<!\S)(\S+)\s+(model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB")
 _OLLAMA_BUF = re.compile(r'msg="(model weights|kv cache|compute graph)"\s+device=(\S+)\s+size="([\d.]+)\s*(GiB|MiB|KiB|B)"')
 _LOG_TIMESTAMP = re.compile(
     r'^\s*(?:time="?|\[)?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?'

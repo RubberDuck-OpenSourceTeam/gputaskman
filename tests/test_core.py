@@ -1947,6 +1947,19 @@ class ModelTests(unittest.TestCase):
             records = parse_load_log(str(path))
         self.assertEqual([(r.device, r.bytes, r.timestamp) for r in records], [("CPU", 10 * MiB, None)])
 
+    def test_long_unbroken_log_line_does_not_stall_the_parse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text(
+                "load_tensors: CUDA0 model buffer size = 100 MiB\n" + "A" * 200_000 + "\n",
+                encoding="utf-8",
+            )
+            started = time.perf_counter()
+            records = parse_load_log(str(path))
+            elapsed = time.perf_counter() - started
+        self.assertEqual([(r.device, r.kind, r.bytes // MiB) for r in records], [("CUDA0", "weights", 100)])
+        self.assertLess(elapsed, 5.0)
+
 
 def gguf(arch: str, **meta) -> GgufInfo:
     md = {"general.architecture": arch}
